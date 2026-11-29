@@ -155,23 +155,25 @@ The browser Stop button and disconnect also stop all audio.
 ### Hold the first response audio during user speech
 
 `FirstResponseAudioHold` uses the adapter's existing pre-send response hook.
-Choose which requests to hold, then bind it to the adapter. `bind(server)` uses
-the adapter's pipeline and holds only requests from the adapter's channel.
-Binding it twice raises `RuntimeError`.
+`bind(server)` uses the adapter's pipeline and covers every request from the
+adapter's channel, including text input. Binding it twice raises `RuntimeError`.
 
 ```python
 from aiavatar.adapter.barge_in import FirstResponseAudioHold
 
-FirstResponseAudioHold(
-    applies_to=lambda request: request.audio_duration > 0,
-).bind(server)
+FirstResponseAudioHold().bind(server)
 ```
 
+To cover only some requests, pass `applies_to`, for example
+`FirstResponseAudioHold(applies_to=lambda request: request.audio_duration > 0)`.
+
 With BARGE-IN enabled, the helper can delay the first non-ACK audio while the
-VAD is recording. Its wait budget is the VAD's `on_recording_started_min_duration`
-minus the speech already recorded. It releases when the recording ends or a
-new turn supersedes it. Expiring the budget releases the wait, while the
-adapter's existing barge-in and transaction checks still govern delivery.
+VAD is recording. When BARGE-IN is disabled or unset for the session, or the
+VAD is not recording, it adds no delay. Its wait budget is the VAD's
+`on_recording_started_min_duration` minus the speech already recorded. It
+releases when the recording ends or a new turn supersedes it. Expiring the
+budget releases the wait, while the adapter's existing barge-in and
+transaction checks still govern delivery.
 
 ## Response transaction IDs
 

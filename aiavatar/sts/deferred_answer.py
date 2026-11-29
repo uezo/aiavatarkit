@@ -70,7 +70,7 @@ class DeferredAnswerScheduler:
         self.resume_text = resume_text
         self.silence_seconds = silence_seconds
         self.empty_answer_pattern = re.compile(empty_answer_pattern)
-        self._is_enabled = is_enabled or (lambda _session_id: True)
+        self._is_enabled = is_enabled if is_enabled is not None else (lambda _session_id: True)
         self._sessions: dict[str, _Session] = {}
         self._closed = False
 

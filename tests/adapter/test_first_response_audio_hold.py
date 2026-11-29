@@ -14,9 +14,10 @@ SESSION = "session"
 
 class FakePipeline:
     def __init__(self):
+        self.barge_in_enabled = True
         self.vad = SimpleNamespace(
             recording_sessions={}, on_recording_started_min_duration=1.5,
-            get_session_data=lambda _session_id, key: True if key == "barge_in_enabled" else None,
+            get_session_data=lambda _session_id, key: self.barge_in_enabled if key == "barge_in_enabled" else None,
         )
 
     def on_accepted(self, callback=None, *, channels=None):
@@ -66,7 +67,7 @@ class FakeAdapter:
 def hold():
     sts = FakePipeline()
     adapter = FakeAdapter(sts)
-    FirstResponseAudioHold(applies_to=lambda request: bool(request.audio_data)).bind(adapter)
+    FirstResponseAudioHold().bind(adapter)
     return sts, adapter
 
 
@@ -147,9 +148,88 @@ async def test_an_early_boundary_releases_held_audio(hold, release):
         await sts.shutdown()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("barge_in_enabled", "held"), [
+    pytest.param(True, True, id="enabled"),
+    pytest.param(False, False, id="disabled"),
+    pytest.param(None, False, id="unset"),
+])
+async def test_text_request_is_held_only_while_barge_in_is_enabled(hold, barge_in_enabled, held):
+    sts, adapter = hold
+    sts.barge_in_enabled = barge_in_enabled
+    request = STSRequest(session_id=SESSION, channel=CHANNEL, text="Hello")
+    await sts.accepted(request)
+    recording = sts.start_recording()
+    first_answer = asyncio.create_task(adapter.prepare_audio(request))
+    try:
+        async with asyncio.timeout(0.5):
+            await asyncio.sleep(0)
+            assert first_answer.done() is not held
+            recording.is_recording = False
+            await first_answer
+    finally:
+        if not first_answer.done():
+            first_answer.cancel()
+            await asyncio.gather(first_answer, return_exceptions=True)
+        await sts.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("fields", "held"), [
+    pytest.param({"audio_data": b"voice"}, True, id="selected"),
+    pytest.param({"text": "Hello"}, False, id="excluded"),
+])
+async def test_applies_to_limits_the_hold_to_selected_requests(fields, held):
+    sts = FakePipeline()
+    adapter = FakeAdapter(sts)
+    FirstResponseAudioHold(applies_to=lambda request: bool(request.audio_data)).bind(adapter)
+    request = STSRequest(session_id=SESSION, channel=CHANNEL, **fields)
+    await sts.accepted(request)
+    recording = sts.start_recording()
+    first_answer = asyncio.create_task(adapter.prepare_audio(request))
+    try:
+        async with asyncio.timeout(0.5):
+            await asyncio.sleep(0)
+            assert first_answer.done() is not held
+            recording.is_recording = False
+            await first_answer
+    finally:
+        if not first_answer.done():
+            first_answer.cancel()
+            await asyncio.gather(first_answer, return_exceptions=True)
+        await sts.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_falsy_applies_to_is_still_used():
+    class NoRequests:
+        """A condition that is falsy, like an empty allowlist."""
+
+        def __call__(self, _request):
+            return False
+
+        def __len__(self):
+            return 0
+
+    sts = FakePipeline()
+    adapter = FakeAdapter(sts)
+    FirstResponseAudioHold(applies_to=NoRequests()).bind(adapter)
+    request = await accept_voice(sts)
+    sts.start_recording()
+    first_answer = asyncio.create_task(adapter.prepare_audio(request))
+    try:
+        await asyncio.sleep(0)
+        assert first_answer.done()
+    finally:
+        if not first_answer.done():
+            first_answer.cancel()
+            await asyncio.gather(first_answer, return_exceptions=True)
+        await sts.shutdown()
+
+
 def test_hold_registers_hooks_only_when_bound_once():
     sts = FakePipeline()
-    audio_hold = FirstResponseAudioHold(applies_to=lambda request: True)
+    audio_hold = FirstResponseAudioHold()
     assert not hasattr(sts, "accepted")
 
     audio_hold.bind(FakeAdapter(sts))

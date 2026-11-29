@@ -21,10 +21,15 @@ class _FirstAudio:
 
 
 class FirstResponseAudioHold:
-    """Briefly hold the first non-ACK audio in an adapter's pre-send hook."""
+    """Briefly hold the first non-ACK audio in an adapter's pre-send hook.
 
-    def __init__(self, *, applies_to: Callable[[STSRequest], bool]):
-        self._applies_to = applies_to
+    Every request from the bound adapter's channel can be held unless
+    ``applies_to`` excludes it. Audio waits only while BARGE-IN is enabled and
+    the VAD is recording.
+    """
+
+    def __init__(self, *, applies_to: Callable[[STSRequest], bool] | None = None):
+        self._applies_to = applies_to if applies_to is not None else (lambda _request: True)
         self._adapter: Adapter | None = None
         self._vad = None
         self._debug = False

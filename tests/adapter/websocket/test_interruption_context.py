@@ -10,6 +10,7 @@ import wave
 
 import pytest
 
+from aiavatar.adapter.barge_in import FirstResponseAudioHold
 from aiavatar.adapter.websocket.server import AIAvatarWebSocketServer, WebSocketSessionData
 from aiavatar.sts import interruption as sts_interruption
 from aiavatar.sts import playback as sts_playback
@@ -167,6 +168,14 @@ async def connected_voice_app(
         await asyncio.gather(*tasks, return_exceptions=True)
         await server.sts.shutdown()
         await tts.close()
+
+
+def voice_wav():
+    with BytesIO() as buffer:
+        with wave.open(buffer, "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            wav.writeframes(VOICE)
+        return buffer.getvalue()
 
 
 def fake_playback_clock(monkeypatch):
@@ -540,18 +549,13 @@ async def test_websocket_voice_turn_resumes_deferred_answer_in_same_context(monk
     resume_text = DEFAULT_RESUME_TEXT
     deferred = f"<ack>{ACK_TEXT}</ack>\n<think>Wait for more detail.</think>\n<answer></answer>"
     resumed = "<ack></ack>\n<think>Give the answer.</think>\n<answer>Visit Kyoto.</answer>"
-    with BytesIO() as buffer:
-        with wave.open(buffer, "wb") as wav:
-            wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-            wav.writeframes(VOICE)
-        audio = buffer.getvalue()
 
     async with connected_voice_app(
         monkeypatch, tmp_path, turn_taking_gate=None, transcripts=(FIRST_REQUEST,),
         barge_in_protected_tags=["ack"],
     ) as (socket, llm, shared_params):
         llm.voice_text_tag = ["ack", "answer"]
-        socket.server.sts.tts.synthesized_bytes = audio
+        socket.server.sts.tts.synthesized_bytes = voice_wav()
         calls = []
 
         async def respond(context_id, user_id, messages, system_prompt_params=None, **kwargs):
@@ -596,6 +600,46 @@ async def test_websocket_voice_turn_resumes_deferred_answer_in_same_context(monk
             assert [message["transaction_id"] for message in socket.sent if message["type"] == "accepted"] == [
                 first_id, retry["transaction_id"],
             ]
+
+
+@pytest.mark.asyncio
+async def test_deferred_answer_reaches_client_with_barge_in_disabled(monkeypatch, tmp_path):
+    deferred = f"<ack>{ACK_TEXT}</ack>\n<think>Wait for more detail.</think>\n<answer></answer>"
+    resumed = "<ack></ack>\n<think>Give the answer.</think>\n<answer>Visit Kyoto.</answer>"
+
+    async with connected_voice_app(
+        monkeypatch, tmp_path, turn_taking_gate=None, transcripts=(FIRST_REQUEST,),
+        barge_in_protected_tags=["ack"],
+    ) as (socket, llm, _):
+        llm.voice_text_tag = ["ack", "answer"]
+        socket.server.sts.tts.synthesized_bytes = voice_wav()
+
+        async def respond(context_id, user_id, messages, system_prompt_params=None, **kwargs):
+            text = deferred if messages[-1]["content"] == FIRST_REQUEST else resumed
+            yield LLMResponse(context_id=context_id, text=text)
+
+        monkeypatch.setattr(llm, "get_llm_stream_response", respond)
+        await socket.send("config", metadata={"barge_in_enabled": False})
+        # Neither helper gets a condition; only the silence wait is shortened.
+        DeferredAnswerScheduler(silence_seconds=0.01).bind(socket.server.sts)
+        FirstResponseAudioHold().bind(socket.server)
+
+        async with asyncio.timeout(3):
+            await socket.feed(VOICE)
+            await socket.feed(SILENCE)
+            start = await socket.wait_for(lambda message: message["type"] == "start")
+            ack = await socket.wait_for(lambda message: message.get("voice_text_tag") == "ack")
+            assert ack["transaction_id"] == start["transaction_id"]
+            assert ack["audio_data"]
+
+            retry = await assert_new_start(
+                socket, start["transaction_id"], DEFAULT_RESUME_TEXT, DEFAULT_RESUME_TEXT,
+            )
+            answer = await socket.wait_for(lambda message: message.get("voice_text_tag") == "answer")
+            assert answer["transaction_id"] == retry["transaction_id"]
+            assert answer["voice_text"] == "Visit Kyoto."
+            assert answer["audio_data"]
+        assert socket.server.sts.vad.get_session_data(SESSION_ID, "barge_in_enabled") is False
 
 
 @pytest.mark.asyncio

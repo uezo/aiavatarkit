@@ -157,6 +157,28 @@ async def test_only_enabled_deferred_answers_schedule_a_resume(text, before_fina
 
 
 @pytest.mark.asyncio
+async def test_falsy_is_enabled_is_still_used():
+    class NoSessions:
+        """A condition that is falsy, like an empty allowlist."""
+
+        def __call__(self, _session_id):
+            return False
+
+        def __len__(self):
+            return 0
+
+    sts = FakePipeline()
+    DeferredAnswerScheduler(resume_text=RESUME_TEXT, silence_seconds=0, is_enabled=NoSessions()).bind(sts)
+    try:
+        source = accept_speech(sts)
+        await sts.observe_response(source, response_for(source))
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(sts.invocations.get(), timeout=0.1)
+    finally:
+        await sts.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replacement", ["speech", "accepted", "disconnect", "shutdown"])
 async def test_pending_resume_yields_to_new_input_or_disconnect(replacement):
     sts = FakePipeline()

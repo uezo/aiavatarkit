@@ -330,7 +330,7 @@ async def test_first_response_audio_hold_leaves_barge_in_to_websocket(make_serve
     )
     vad.recording_sessions = {SESSION_ID: recording}
     vad.set_session_data(SESSION_ID, "barge_in_enabled", True)
-    FirstResponseAudioHold(applies_to=lambda request: request.audio_duration > 0).bind(server)
+    FirstResponseAudioHold().bind(server)
 
     await begin(server, "A")
     request = STSRequest(session_id=SESSION_ID, transaction_id="A", audio_duration=0.5, channel=server.channel)
