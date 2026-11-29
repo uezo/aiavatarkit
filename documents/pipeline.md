@@ -295,6 +295,16 @@ response handler. The default English instruction asks for a short answer and
 an empty ACK. That request can run only once per reservation.
 Tool calls and guardrail responses do not create reservations.
 
+The scheduler does not read the adapter's BARGE-IN setting. With BARGE-IN
+disabled, the maintained browser clients send silence instead of microphone
+audio while the ACK plays, so the answer follows the ACK without waiting for
+more speech.
+
+When the LLM voices both tags, ask for each tag on its own line, as in the
+[Voice Text Tag](llm.md#voice-text-tag-think-before-answering) example.
+Otherwise, the follow-up's empty ACK can leave the whole answer silent. The
+default `empty_answer_pattern` accepts whitespace between the tags.
+
 Use one scheduler per pipeline. `bind(sts)` registers the scheduler's hooks, and
 binding a scheduler twice raises `RuntimeError`.
 Use `is_enabled(session_id)` to limit it to selected sessions. `silence_seconds`
