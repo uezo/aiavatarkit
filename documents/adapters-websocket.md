@@ -154,23 +154,41 @@ The browser Stop button and disconnect also stop all audio.
 
 ### Hold the first response audio during user speech
 
-`FirstResponseAudioHold` uses the adapter's existing pre-send response hook.
-Install it after creating the adapter and choose which requests to hold.
+`FirstResponseAudioHold` delays the first non-ACK audio chunk of a reply when
+BARGE-IN is enabled and the user starts speaking again. Bind it once to the
+WebSocket server. By default it covers VAD requests with `audio_duration > 0`
+and follow-ups from the [deferred answer scheduler](pipeline.md#deferred-answers).
 
 ```python
-from aiavatar.adapter.interruption import FirstResponseAudioHold
+from aiavatar.adapter.barge_in import FirstResponseAudioHold
 
-FirstResponseAudioHold(
-    server.sts, server.on_response, channels=server.channel,
-    applies_to=lambda request: request.audio_duration > 0,
-)
+FirstResponseAudioHold().bind(server)
 ```
 
-With BARGE-IN enabled, the helper can delay the first non-ACK audio while the
-VAD is recording. Its wait budget is the VAD's `on_recording_started_min_duration`
-minus the speech already recorded. It releases when the recording ends or a
-new turn supersedes it. Expiring the budget releases the wait, while the
-adapter's existing barge-in and transaction checks still govern delivery.
+ACKs pass immediately. The hold has no timeout. When the VAD confirms a
+barge-in, `mute_on_barge_in=True` lets the adapter drop the held answer.
+With `SileroStreamSpeechDetector`, even a short utterance can reach the
+turn-taking gate after recording ends. If the user starts speaking again
+while the gate is deciding, the hold continues through that utterance too.
+The held answer can play once all pending speech is discarded. If the adapter
+accepts a new transaction, it drops the superseded answer. Disabling BARGE-IN
+also releases the hold.
+If microphone frames stop mid-recording, the answer can remain held until
+the session ends or BARGE-IN is disabled.
+
+Use `use_invoke_queue=True` to preserve the earlier request and its reply in
+the conversation history available to a correction. The queue worker finishes
+generating and saving the earlier reply before processing the correction, even
+while audio delivery is on hold. With direct invocation (the default), holding
+audio also pauses generation. A correction can reach the LLM before the earlier
+turn is saved, or interrupt it before it can be saved at all. If the history
+is still empty, the correction can start a new conversation.
+
+Pass `applies_to` to replace the default request selection. For example,
+`FirstResponseAudioHold(applies_to=lambda request: request.audio_duration > 0)`
+covers only VAD requests. Keep ordinary client `invoke` requests out of a
+custom selection. The WebSocket receive loop awaits each invoke and can
+process the microphone input needed to settle a hold only after it returns.
 
 ## Response transaction IDs
 
@@ -181,6 +199,8 @@ When a new transaction interrupts the previous one, the synthetic interrupted
 `final` carries the old transaction's ID and `accepted` carries the new one.
 Each transaction ends with one `final`: a transaction that already sent its own
 `final` gets no synthetic one, and no output of the old transaction follows it.
+If a response becomes undeliverable during an `on_response` hook, the server
+skips the remaining hooks for that response.
 
 Session controls such as `connected`, `voiced`, and the session-wide `stop`
 notification may have no transaction ID. Clients also accept older responses
@@ -191,10 +211,13 @@ the transaction ID in [playback start notifications](../examples/websocket/READM
 ## Context for interruptions
 
 The LLM can use the part of the assistant response that had already played when
-the user started speaking. This option uses playback reports from the client and
-requires a VAD that calls `on_speech_started` callbacks with `(session_id, metadata)`,
-such as `SileroStreamSpeechDetector`. The adapter updates the recording's metadata
-in place. Enable it when constructing the adapter.
+the user started speaking. With this option, the adapter creates an
+[`InterruptionContext`](pipeline.md#interruption-context), available as
+`aiavatar_app.interruption_context`. The adapter reports what it delivered and
+the client's playback reports to it, and the plugin decides what to tell the
+LLM. It requires a VAD that calls `on_speech_started` callbacks with
+`(session_id, metadata)`, such as `SileroStreamSpeechDetector`, and updates the
+recording's metadata in place. Enable it when constructing the adapter.
 
 ```python
 aiavatar_app = AIAvatarWebSocketServer(
@@ -213,8 +236,8 @@ any history. If the pipeline creates a new conversation ID in that case, it
 processes the follow-up as an ordinary request without the interruption
 supplement.
 
-The adapter reads the browser's playback reports directly for interruption
-context, with or without a turn-taking gate. If you use
+The adapter forwards the browser's playback reports to the plugin, with or
+without a turn-taking gate. If you use
 [playback-aware turn taking](vad-turn-taking.md#quick-start-with-jev), keep
 forwarding the same reports to the gate in your `on_request` hook.
 
@@ -225,7 +248,7 @@ The spoken text remains available for follow-up utterances until the browser
 reports that the reply's last audio clip has played in full.
 Successive chunks in the same streamed reply retain the earlier spoken text.
 
-The adapter matches reported playback to the response's audio chunks by
+The plugin matches reported playback to the delivered audio chunks by
 transaction ID and `voice_text`. Unplayed chunks do not contribute to the
 spoken text. ACKs use the same playback start and end reports as answers.
 The browser selects the final non-ACK audio clip for its playback final
@@ -234,33 +257,34 @@ remains available as interruption context after playback ends.
 
 When an ordinary `stop` removes voiced audio before it starts, the browser sends
 a `playback` report with `event: "discarded"`, `transaction_id`, and the clip's
-`voice_text` in `text`. The adapter matches the report to an unplayed clip and
+`voice_text` in `text`. The plugin matches the report to an unplayed clip and
 adds its text to the next LLM user message in the same conversation. It consumes
 each confirmed cancellation once and processes requests without waiting for a
-report. The cancellation note is added after the `start` message is sent. It can
-be retained in LLM history without changing the system prompt. Turn-taking gates
-can ignore `discarded` reports.
+report. The note can be retained in LLM history without changing the system
+prompt. Turn-taking gates can ignore `discarded` reports.
 
 When there is no spoken prefix and the active response has sent no audio, the
-adapter can capture that response's transaction ID and the last transaction
-that sent audio or an ordinary `final`.
-The pipeline uses those IDs to recover the unanswered text of earlier requests
-that reached processing. A request replaced while waiting in the queue is
-discarded. A normal new turn starts a fresh chain.
+plugin captures that response's transaction ID and the last transaction that
+sent audio or an ordinary `final`. It uses those IDs to recover the unanswered
+text of earlier requests that reached processing. A request replaced while
+waiting in the queue is discarded. A normal new turn starts a fresh chain.
 
-The supplement applies to the accepted recording in the same connection and
+The notes apply to the accepted recording in the same connection and
 conversation. Use a fresh `session_id` for every WebSocket session, including
-reconnects. Pass an existing `context_id` to resume a conversation. When processing
-begins, the adapter finds the session by `session_id` and passes the captured
-facts to the pipeline. The pipeline creates tracking state at session start
-and removes it when the session closes. Requests can only update existing state.
-`start.metadata.request_text`,
-the QuickResponder when used, and the main LLM receive the augmented text.
+reconnects. Pass an existing `context_id` to resume a conversation. The plugin
+creates tracking state when the session starts and removes it when the session
+closes. Requests cannot create that state. The interruption note is added before
+the `start` message, so `start.metadata.request_text`, the QuickResponder when
+used, and the main LLM receive the annotated text, while
 `start.metadata.recognized_text` still contains the original transcript. The
-system prompt stays the same, and the LLM's conversation history can retain the
-augmented user message.
+note about discarded speech is added after `start`. The system prompt stays the
+same, and the LLM's conversation history can retain the annotated user message.
 
-Override the wording with the [pipeline's interruption templates](pipeline.md#interruption-context).
+Override the wording with the
+[plugin's templates](pipeline.md#interruption-context). Pass them to the adapter
+as `interruption_spoken_template`, `interruption_before_audio_template`, and
+`interruption_discarded_template`, or set them later on
+`aiavatar_app.interruption_context`.
 
 ## Connection and disconnection handling
 

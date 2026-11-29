@@ -30,6 +30,8 @@ class RecordingSession(SileroRecordingSession):
         # Recognition task tracking
         self.pending_recognition_task: Optional[asyncio.Task] = None
         self.recognition_sequence: int = 0  # Sequence number for ordering
+        # Final speech callbacks can still be running after a recording resets.
+        self.pending_speech_tasks: dict[str, asyncio.Task] = {}
 
     def reset(self):
         super().reset()
@@ -206,6 +208,28 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
 
     async def execute_on_speech_detected(self, recorded_data: bytes, text: str, metadata: dict, recorded_duration: float, session_id: str):
         await self._execute_on_speech_detected(recorded_data, text, metadata, recorded_duration, session_id)
+
+    def _dispatch_speech_detected(self, session: RecordingSession, text: str, recorded_duration: float):
+        recording_id = session.recording_id
+        metadata = {
+            **session.recording_metadata,
+            **(self._build_vad_performance_metadata(session) or {}),
+            "recording_id": recording_id,
+        }
+        task = asyncio.create_task(self.execute_on_speech_detected(
+            bytes(session.buffer), text, metadata, recorded_duration, session.session_id,
+        ))
+        if recording_id is None:
+            return
+
+        pending = session.pending_speech_tasks
+        pending[recording_id] = task
+
+        def discard_finished(finished: asyncio.Task):
+            if pending.get(recording_id) is finished:
+                del pending[recording_id]
+
+        task.add_done_callback(discard_finished)
 
     async def _wait_pending_recognition_task(self, session: RecordingSession, context: str):
         task = session.pending_recognition_task
@@ -392,19 +416,7 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
                             session.reset()
                             return session.is_recording
 
-                    recorded_data = bytes(session.buffer)
-                    metadata = {
-                        **session.recording_metadata,
-                        **(self._build_vad_performance_metadata(session) or {}),
-                        "recording_id": session.recording_id,
-                    }
-                    asyncio.create_task(self.execute_on_speech_detected(
-                        recorded_data,
-                        final_text,
-                        metadata,
-                        session.record_duration,
-                        session.session_id,
-                    ))
+                    self._dispatch_speech_detected(session, final_text, session.record_duration)
                 else:
                     if self.debug:
                         logger.info("No text recognized at max duration, skipping")
@@ -455,19 +467,7 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
                                 session.reset()
                                 return session.is_recording
 
-                        recorded_data = bytes(session.buffer)
-                        metadata = {
-                            **session.recording_metadata,
-                            **(self._build_vad_performance_metadata(session) or {}),
-                            "recording_id": session.recording_id,
-                        }
-                        asyncio.create_task(self.execute_on_speech_detected(
-                            recorded_data,
-                            final_text,
-                            metadata,
-                            recorded_duration,
-                            session.session_id,
-                        ))
+                        self._dispatch_speech_detected(session, final_text, recorded_duration)
                     else:
                         if self.debug:
                             logger.info("No text recognized, skipping")

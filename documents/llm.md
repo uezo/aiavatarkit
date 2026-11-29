@@ -96,10 +96,21 @@ llm = ChatGPTService(
 
 # Multiple tags: vocalize both <ack> and <answer>, skip <think>
 llm = ChatGPTService(
-    system_prompt="Output <ack>first reaction</ack><think>reasoning</think><answer>full response</answer>",
+    system_prompt=(
+        "Put each tag on its own line:\n"
+        "<ack>first reaction</ack>\n"
+        "<think>reasoning</think>\n"
+        "<answer>full response</answer>"
+    ),
     voice_text_tag=["ack", "answer"]
 )
 ```
+
+The service extracts voice text one sentence at a time, splitting at
+`split_chars`, which include a newline by default. With several tags, put each
+tag on its own line, as in the example. If the end of the `<ack>` text and
+`<answer>` fall in the same sentence, part of the response is not voiced, and
+an empty `<ack></ack>` can leave the whole answer silent.
 
 When `voice_text` is extracted from a configured tag, the corresponding
 `LLMResponse` and pipeline `STSResponse` chunk carry the tag name

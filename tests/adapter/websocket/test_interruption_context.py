@@ -10,9 +10,12 @@ import wave
 
 import pytest
 
-from aiavatar.adapter import interruption as adapter_interruption
+from aiavatar.adapter.barge_in import FirstResponseAudioHold
 from aiavatar.adapter.websocket.server import AIAvatarWebSocketServer, WebSocketSessionData
+from aiavatar.sts import interruption as sts_interruption
+from aiavatar.sts import playback as sts_playback
 from aiavatar.sts.deferred_answer import DEFAULT_RESUME_TEXT, DeferredAnswerScheduler
+from aiavatar.sts.interruption import InterruptionContext
 from aiavatar.sts.llm import LLMResponse, LLMServiceDummy
 from aiavatar.sts.models import STSResponse
 from aiavatar.sts.stt.base import SpeechRecognitionResult
@@ -47,12 +50,14 @@ class CapturingLLM(LLMServiceDummy):
     def __init__(self, database, *, first_ack=False):
         super().__init__(db_connection_str=str(database), system_prompt=SYSTEM_PROMPT)
         self.calls = asyncio.Queue()
+        self.last_messages = []
         self.release_first_response = asyncio.Event()
         self.first_ack = first_ack
 
     async def get_llm_stream_response(
         self, context_id, user_id, messages, system_prompt_params=None, **kwargs,
     ):
+        self.last_messages = messages.copy()
         self.calls.put_nowait((messages[0]["content"], messages[-1]["content"], system_prompt_params))
         if messages[-1]["content"] == FIRST_REQUEST:
             if self.first_ack:
@@ -86,6 +91,11 @@ class Socket:
     async def feed(self, pcm):
         await self.send("data", audio_data=base64.b64encode(pcm).decode())
 
+    def delivered_audio(self):
+        return [
+            (message["transaction_id"], message["voice_text"]) for message in self.sent if message.get("audio_data")
+        ]
+
     async def wait_for(self, predicate, after=0):
         while True:
             for message in self.sent[after:]:
@@ -98,7 +108,8 @@ class Socket:
 @asynccontextmanager
 async def connected_voice_app(
     monkeypatch, tmp_path, *, wakewords=None, turn_taking_gate=DEFAULT_GATE,
-    transcripts=(FIRST_REQUEST, FOLLOW_UP, NORMAL_REQUEST), first_ack=False, **server_options,
+    transcripts=(FIRST_REQUEST, FOLLOW_UP, NORMAL_REQUEST), first_ack=False, use_invoke_queue=True,
+    **server_options,
 ):
     transcripts = iter(transcripts)
     if turn_taking_gate is DEFAULT_GATE:
@@ -135,7 +146,7 @@ async def connected_voice_app(
         db_connection_str=str(tmp_path / "pipeline.db"),
         voice_recorder=SimpleNamespace(),
         voice_recorder_enabled=False,
-        use_invoke_queue=True,
+        use_invoke_queue=use_invoke_queue,
         merge_request_threshold=0,
         mute_on_barge_in=True,
         include_interruption_context=True,
@@ -166,10 +177,18 @@ async def connected_voice_app(
         await tts.close()
 
 
+def voice_wav():
+    with BytesIO() as buffer:
+        with wave.open(buffer, "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            wav.writeframes(VOICE)
+        return buffer.getvalue()
+
+
 def fake_playback_clock(monkeypatch):
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(playback_session, "time", SimpleNamespace(monotonic=lambda: clock.now))
-    monkeypatch.setattr(adapter_interruption, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(sts_playback, "monotonic", lambda: clock.now)
     return clock
 
 
@@ -256,7 +275,7 @@ async def interrupt_during_playback(socket, llm, clock):
 
 def test_playback_prefix_accumulates_across_chunks_when_previous_end_arrives_late(monkeypatch):
     clock = fake_playback_clock(monkeypatch)
-    state = adapter_interruption.InterruptionState()
+    state = sts_playback.PlaybackLedger()
     transaction_id = "response"
     state.observe(STSResponse(type="start", context_id="conversation", transaction_id=transaction_id))
     for text in ("ABCD", "EFGH"):
@@ -279,7 +298,7 @@ def test_playback_prefix_accumulates_across_chunks_when_previous_end_arrives_lat
 
 def test_unplayed_ack_is_excluded_when_answer_starts(monkeypatch):
     clock = fake_playback_clock(monkeypatch)
-    state = adapter_interruption.InterruptionState()
+    state = sts_playback.PlaybackLedger()
     state.observe(STSResponse(type="start", context_id="conversation", transaction_id="response"))
     for text in (ACK_TEXT, FIRST_RESPONSE):
         state.observe(STSResponse(type="chunk", transaction_id="response", voice_text=text, audio_data=b"voice"))
@@ -295,7 +314,7 @@ def test_unplayed_ack_is_excluded_when_answer_starts(monkeypatch):
 @pytest.mark.parametrize("replace_answer", [False, True], ids=["answer-prefix", "answer-replaced"])
 def test_ack_playback_from_previous_transaction_is_attributed_to_its_audio(monkeypatch, replace_answer):
     clock = fake_playback_clock(monkeypatch)
-    state = adapter_interruption.InterruptionState()
+    state = sts_playback.PlaybackLedger()
     context_id = "conversation"
     state.observe(STSResponse(type="start", context_id=context_id, transaction_id="earlier-response"))
     state.observe(STSResponse(
@@ -347,7 +366,7 @@ def test_ack_playback_from_previous_transaction_is_attributed_to_its_audio(monke
 
 def test_playback_from_another_context_does_not_hide_pending_request(monkeypatch):
     clock = fake_playback_clock(monkeypatch)
-    state = adapter_interruption.InterruptionState()
+    state = sts_playback.PlaybackLedger()
     state.observe(STSResponse(type="start", context_id="earlier-context", transaction_id="earlier-response"))
     state.observe(STSResponse(
         type="chunk", transaction_id="earlier-response", voice_text=ACK_TEXT, audio_data=b"voice",
@@ -371,7 +390,7 @@ def test_playback_from_another_context_does_not_hide_pending_request(monkeypatch
 
 def test_nonfinal_audio_remains_eligible_after_playback_ends(monkeypatch):
     clock = fake_playback_clock(monkeypatch)
-    state = adapter_interruption.InterruptionState()
+    state = sts_playback.PlaybackLedger()
     state.observe(STSResponse(type="start", context_id="conversation", transaction_id="response"))
     state.observe(STSResponse(
         type="chunk", transaction_id="response", voice_text=FIRST_RESPONSE, audio_data=b"voice",
@@ -396,7 +415,7 @@ def test_nonfinal_audio_remains_eligible_after_playback_ends(monkeypatch):
 @pytest.mark.parametrize("final_first", [True, False], ids=["final-before-end", "final-after-end"])
 def test_final_playback_remains_eligible_only_until_completed(monkeypatch, final_first):
     clock = fake_playback_clock(monkeypatch)
-    state = adapter_interruption.InterruptionState()
+    state = sts_playback.PlaybackLedger()
     state.observe(STSResponse(type="start", context_id="conversation", transaction_id="response"))
     state.observe(STSResponse(
         type="chunk", transaction_id="response", voice_text=FIRST_RESPONSE, audio_data=b"voice",
@@ -445,7 +464,9 @@ async def test_spoken_prefix_is_captured_at_recording_onset_after_sts_final(monk
             prompt, text, params = await llm.calls.get()
             assert prompt == "Reply to Aki."
             assert params == {"name": "Aki"}
-            assert text.startswith("$The user started speaking during the previous response.")
+            assert text.startswith(
+                "$When the user started speaking, assistant audio had played up to the point shown below."
+            )
             assert text.endswith(
                 "\n\nAssistant audio played so far (estimated):\nAB\n\n"
                 f"Current user message:\n{FOLLOW_UP}"
@@ -535,18 +556,13 @@ async def test_websocket_voice_turn_resumes_deferred_answer_in_same_context(monk
     resume_text = DEFAULT_RESUME_TEXT
     deferred = f"<ack>{ACK_TEXT}</ack>\n<think>Wait for more detail.</think>\n<answer></answer>"
     resumed = "<ack></ack>\n<think>Give the answer.</think>\n<answer>Visit Kyoto.</answer>"
-    with BytesIO() as buffer:
-        with wave.open(buffer, "wb") as wav:
-            wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-            wav.writeframes(VOICE)
-        audio = buffer.getvalue()
 
     async with connected_voice_app(
         monkeypatch, tmp_path, turn_taking_gate=None, transcripts=(FIRST_REQUEST,),
         barge_in_protected_tags=["ack"],
     ) as (socket, llm, shared_params):
         llm.voice_text_tag = ["ack", "answer"]
-        socket.server.sts.tts.synthesized_bytes = audio
+        socket.server.sts.tts.synthesized_bytes = voice_wav()
         calls = []
 
         async def respond(context_id, user_id, messages, system_prompt_params=None, **kwargs):
@@ -555,7 +571,7 @@ async def test_websocket_voice_turn_resumes_deferred_answer_in_same_context(monk
             yield LLMResponse(context_id=context_id, text=text)
 
         monkeypatch.setattr(llm, "get_llm_stream_response", respond)
-        DeferredAnswerScheduler(socket.server.sts, silence_seconds=0.01)
+        DeferredAnswerScheduler(silence_seconds=0.01).bind(socket.server.sts)
 
         async with asyncio.timeout(3):
             await socket.feed(VOICE)
@@ -591,6 +607,245 @@ async def test_websocket_voice_turn_resumes_deferred_answer_in_same_context(monk
             assert [message["transaction_id"] for message in socket.sent if message["type"] == "accepted"] == [
                 first_id, retry["transaction_id"],
             ]
+
+
+@pytest.mark.asyncio
+async def test_deferred_answer_reaches_client_with_barge_in_disabled(monkeypatch, tmp_path):
+    deferred = f"<ack>{ACK_TEXT}</ack>\n<think>Wait for more detail.</think>\n<answer></answer>"
+    resumed = "<ack></ack>\n<think>Give the answer.</think>\n<answer>Visit Kyoto.</answer>"
+
+    async with connected_voice_app(
+        monkeypatch, tmp_path, turn_taking_gate=None, transcripts=(FIRST_REQUEST,),
+        barge_in_protected_tags=["ack"],
+    ) as (socket, llm, _):
+        llm.voice_text_tag = ["ack", "answer"]
+        socket.server.sts.tts.synthesized_bytes = voice_wav()
+
+        async def respond(context_id, user_id, messages, system_prompt_params=None, **kwargs):
+            text = deferred if messages[-1]["content"] == FIRST_REQUEST else resumed
+            yield LLMResponse(context_id=context_id, text=text)
+
+        monkeypatch.setattr(llm, "get_llm_stream_response", respond)
+        await socket.send("config", metadata={"barge_in_enabled": False})
+        # Neither helper gets a condition; only the silence wait is shortened.
+        DeferredAnswerScheduler(silence_seconds=0.01).bind(socket.server.sts)
+        FirstResponseAudioHold().bind(socket.server)
+
+        async with asyncio.timeout(3):
+            await socket.feed(VOICE)
+            await socket.feed(SILENCE)
+            start = await socket.wait_for(lambda message: message["type"] == "start")
+            ack = await socket.wait_for(lambda message: message.get("voice_text_tag") == "ack")
+            assert ack["transaction_id"] == start["transaction_id"]
+            assert ack["audio_data"]
+
+            retry = await assert_new_start(
+                socket, start["transaction_id"], DEFAULT_RESUME_TEXT, DEFAULT_RESUME_TEXT,
+            )
+            answer = await socket.wait_for(lambda message: message.get("voice_text_tag") == "answer")
+            assert answer["transaction_id"] == retry["transaction_id"]
+            assert answer["voice_text"] == "Visit Kyoto."
+            assert answer["audio_data"]
+        assert socket.server.sts.vad.get_session_data(SESSION_ID, "barge_in_enabled") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_invoke_queue", [True, False], ids=["queue", "direct"])
+async def test_typed_answer_is_delivered_while_recording_remains_unconfirmed(
+    monkeypatch, tmp_path, use_invoke_queue,
+):
+    async with connected_voice_app(
+        monkeypatch, tmp_path, turn_taking_gate=None, use_invoke_queue=use_invoke_queue,
+    ) as (socket, _, _):
+        FirstResponseAudioHold().bind(socket.server)
+        socket.server.sts.tts.synthesized_bytes = voice_wav()
+        await socket.send("config", metadata={"barge_in_enabled": True})
+        await socket.feed(VOICE)
+        recording = socket.server.sts.vad.recording_sessions[SESSION_ID]
+        assert recording.is_recording and not recording.on_recording_started_triggered
+
+        # A typed invoke occupies the receive loop until its answer completes.
+        # No further audio or gate decision is needed to deliver it.
+        async with asyncio.timeout(1):
+            await socket.send(
+                "invoke", user_id=USER_ID, text="Typed question", system_prompt_params={"name": "Aki"},
+            )
+        final = socket.sent[-1]
+        assert final["type"] == "final"
+        assert socket.delivered_audio() == [(final["transaction_id"], "Sure.")]
+        assert recording.is_recording and not recording.on_recording_started_triggered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_invoke_queue", [True, False], ids=["queue", "direct"])
+@pytest.mark.parametrize("first_audio_before_reset", [True, False], ids=["before-reset", "after-reset"])
+@pytest.mark.parametrize("take_turn", [False, True], ids=["discard", "take"])
+async def test_short_speech_waits_for_turn_taking_before_first_answer_delivery(
+    monkeypatch, tmp_path, use_invoke_queue, first_audio_before_reset, take_turn,
+):
+    gate = PlaybackGate(bypass_enabled=False)
+    evaluating_follow_up = asyncio.Event()
+    release_gate = asyncio.Event()
+
+    async def decide(user_text, assistant_spoken_text, **kwargs):
+        if user_text == FOLLOW_UP:
+            evaluating_follow_up.set()
+            await release_gate.wait()
+            return TurnTakingDecision(take_turn, None, "fixture")
+        return TurnTakingDecision(True, None, "fixture")
+
+    monkeypatch.setattr(gate, "should_take_turn", decide)
+    async with connected_voice_app(
+        monkeypatch, tmp_path, turn_taking_gate=gate, use_invoke_queue=use_invoke_queue,
+    ) as (socket, llm, _):
+        socket.server.sts.tts.synthesized_bytes = voice_wav()
+        await socket.send("config", metadata={"barge_in_enabled": True})
+        first_audio_ready = asyncio.Event()
+
+        @socket.server.on_response
+        async def notice_first_answer(message, response):
+            if response.type == "chunk" and message.audio_data and message.voice_text == FIRST_RESPONSE:
+                first_audio_ready.set()
+
+        @socket.server.sts.on_before_start(channels=socket.server.channel)
+        async def wait_for_accepted_message(request):
+            # In direct mode the in-memory socket writes without yielding to the accepted task.
+            await socket.wait_for(lambda m: (
+                m["type"] == "accepted" and m["transaction_id"] == request.transaction_id
+            ))
+
+        FirstResponseAudioHold().bind(socket.server)
+        async with asyncio.timeout(3):
+            first_id = (await start_first_response(socket, llm))["transaction_id"]
+            await socket.feed(VOICE)
+            recording = socket.server.sts.vad.recording_sessions[SESSION_ID]
+            assert recording.is_recording and not recording.on_recording_started_triggered
+            if first_audio_before_reset:
+                llm.release_first_response.set()
+                await first_audio_ready.wait()
+
+            await socket.feed(SILENCE)
+            await evaluating_follow_up.wait()
+            assert not recording.is_recording
+            if not first_audio_before_reset:
+                llm.release_first_response.set()
+                await first_audio_ready.wait()
+
+            assert socket.delivered_audio() == []
+            release_gate.set()
+
+            first_final = await socket.wait_for(lambda m: m["type"] == "final" and m["transaction_id"] == first_id)
+            if take_turn:
+                assert first_final["metadata"]["interrupted"] is True
+                second = await socket.wait_for(lambda m: m["type"] == "start" and m["transaction_id"] != first_id)
+                assert second["metadata"]["recognized_text"] == FOLLOW_UP
+                second_id = second["transaction_id"]
+                await socket.wait_for(lambda m: m["type"] == "final" and m["transaction_id"] == second_id)
+                expected_audio = [(second_id, "Sure.")]
+            else:
+                assert not first_final["metadata"].get("interrupted")
+                assert llm.calls.empty()
+                expected_audio = [(first_id, FIRST_RESPONSE)]
+
+            assert socket.delivered_audio() == expected_audio
+            assert [m for m in socket.sent if m["type"] == "final" and m["transaction_id"] == first_id] == [first_final]
+
+
+@pytest.mark.asyncio
+async def test_queued_short_turn_suppresses_old_audio_before_it_can_start(monkeypatch, tmp_path):
+    async with connected_voice_app(
+        monkeypatch, tmp_path, interruption_before_audio_template=BEFORE_AUDIO_TEMPLATE,
+    ) as (socket, llm, _):
+        socket.server.sts.tts.synthesized_bytes = voice_wav()
+        await socket.send("config", metadata={"barge_in_enabled": True})
+        FirstResponseAudioHold().bind(socket.server)
+        async with asyncio.timeout(3):
+            first = await start_first_response(socket, llm)
+            first_id = first["transaction_id"]
+            queue = socket.server.sts._request_queues[SESSION_ID]
+            put = queue.put
+            follow_up_queued = asyncio.Event()
+
+            async def observe_enqueue(item):
+                await put(item)
+                follow_up_queued.set()
+
+            monkeypatch.setattr(queue, "put", observe_enqueue)
+            await socket.feed(VOICE)
+            await socket.feed(SILENCE)
+            await follow_up_queued.wait()
+            # The worker is still generating A. B has passed the gate but cannot start yet.
+            assert queue.qsize() == 1
+            assert [m["transaction_id"] for m in socket.sent if m["type"] == "accepted"] == [first_id]
+            llm.release_first_response.set()
+
+            second = await socket.wait_for(lambda m: m["type"] == "start" and m["transaction_id"] != first_id)
+            second_id = second["transaction_id"]
+            await socket.wait_for(lambda m: m["type"] == "final" and m["transaction_id"] == second_id)
+            old_finals = [m for m in socket.sent if m["type"] == "final" and m["transaction_id"] == first_id]
+            assert len(old_finals) == 1 and old_finals[0]["metadata"]["interrupted"] is True
+            assert socket.delivered_audio() == [(second_id, "Sure.")]
+            assert second["context_id"] == first["context_id"]
+            follow_up_text = BEFORE_AUDIO_TEMPLATE.format(previous_request=FIRST_REQUEST, request_text=FOLLOW_UP)
+            assert llm.last_messages[-3:] == [
+                {"role": "user", "content": FIRST_REQUEST},
+                {"role": "assistant", "content": FIRST_RESPONSE},
+                {"role": "user", "content": follow_up_text},
+            ]
+
+
+@pytest.mark.asyncio
+async def test_first_answer_waits_while_the_vad_catches_up_on_speech(monkeypatch, tmp_path):
+    async with connected_voice_app(monkeypatch, tmp_path, turn_taking_gate=None) as (socket, llm, _):
+        socket.server.sts.tts.synthesized_bytes = voice_wav()
+        await socket.send("config", metadata={"barge_in_enabled": True})
+        vad = socket.server.sts.vad
+        answer_ready = asyncio.Event()
+
+        @socket.server.on_response
+        async def notice_first_answer(message, response):
+            if response.type == "chunk" and message.audio_data and message.voice_text == FIRST_RESPONSE:
+                answer_ready.set()
+
+        FirstResponseAudioHold().bind(socket.server)
+        first = await asyncio.wait_for(start_first_response(socket, llm), timeout=3)
+        first_id = first["transaction_id"]
+
+        def first_audio_sent():
+            return any(
+                message.get("transaction_id") == first_id and message.get("audio_data")
+                for message in socket.sent
+            )
+
+        # The next microphone packet has arrived but is still being processed.
+        await socket.feed(VOICE)
+        recording = vad.recording_sessions[SESSION_ID]
+        assert recording.is_recording and not recording.on_recording_started_triggered
+        vad_ready = asyncio.Event()
+        process_samples = vad.process_samples
+
+        async def wait_then_process(samples, session_id):
+            await vad_ready.wait()
+            return await process_samples(samples, session_id)
+
+        monkeypatch.setattr(vad, "process_samples", wait_then_process)
+        feeding = asyncio.create_task(socket.feed(VOICE))
+        try:
+            async with asyncio.timeout(3):
+                llm.release_first_response.set()
+                await answer_ready.wait()
+                assert not first_audio_sent()
+                vad_ready.set()
+                await feeding
+                assert recording.on_recording_started_triggered
+                final = await socket.wait_for(lambda message: (
+                    message["type"] == "final" and message.get("transaction_id") == first_id
+                ))
+                assert final["metadata"]["interrupted"]
+                assert not first_audio_sent()
+        finally:
+            vad_ready.set()
+            await asyncio.gather(feeding, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -924,6 +1179,46 @@ async def test_interruption_excludes_speech_from_replaced_queue_entry(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_direct_mode_follow_up_quotes_request_whose_start_is_still_being_delivered(monkeypatch, tmp_path):
+    async with connected_voice_app(
+        monkeypatch, tmp_path, turn_taking_gate=None, use_invoke_queue=False,
+        interruption_before_audio_template=BEFORE_AUDIO_TEMPLATE,
+    ) as (socket, llm, _):
+        server = socket.server
+        # Both turns continue a conversation with history, so neither starts a new one.
+        await llm.context_manager.add_histories("conversation", [{"role": "user", "content": "Hello"}])
+        server.sts.vad.set_session_data(SESSION_ID, "context_id", "conversation")
+
+        send_text = socket.send_text
+
+        async def send_over_network(text):
+            await asyncio.sleep(0)  # A real socket write yields to the event loop.
+            await send_text(text)
+
+        socket.send_text = send_over_network
+        first_start_held = asyncio.Event()
+        release_first_start = asyncio.Event()
+
+        @server.on_response
+        async def hold_first_start(_message, response):
+            if response.type == "start" and response.metadata["recognized_text"] == FIRST_REQUEST:
+                first_start_held.set()
+                await release_first_start.wait()
+
+        async with asyncio.timeout(3):
+            await socket.feed(VOICE)
+            await socket.feed(SILENCE)
+            await first_start_held.wait()
+
+            # Without the queue, the follow-up runs while the first start is still on its way.
+            await record_follow_up(socket)
+            expected = BEFORE_AUDIO_TEMPLATE.format(previous_request=FIRST_REQUEST, request_text=FOLLOW_UP)
+            assert await llm.calls.get() == ("Reply to Aki.", expected, {"name": "Aki"})
+            release_first_start.set()
+            llm.release_first_response.set()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("first_heard", [False, True], ids=["first-unheard", "first-heard-after-onset"])
 async def test_interruption_combines_processed_requests_before_audio(monkeypatch, tmp_path, first_heard):
     async with connected_voice_app(
@@ -1001,7 +1296,7 @@ async def test_interruption_requires_the_final_request_context(monkeypatch, tmp_
         @socket.server.sts.on_accepted(channels=socket.server.channel)
         async def change_context(request):
             if request.text == FOLLOW_UP:
-                seen_interruptions.append(request.request_context.interruption)
+                seen_interruptions.append(InterruptionContext.get_interruption(request))
                 request.context_id = new_context_id
 
         async with asyncio.timeout(3):
@@ -1052,7 +1347,7 @@ async def test_queued_spoken_context_is_ignored_after_session_finalization(monke
             monkeypatch.setattr(request_queue, "put", observe_enqueue)
             await record_follow_up(socket)
             queued_request = await enqueued.get()
-            assert queued_request.request_context.interruption.spoken_text == "AB"
+            assert InterruptionContext.get_interruption(queued_request).spoken_text == "AB"
             assert request_queue.qsize() == 1
 
             await pipeline.finalize(SESSION_ID)
@@ -1062,35 +1357,38 @@ async def test_queued_spoken_context_is_ignored_after_session_finalization(monke
             follow_up = await assert_new_start(socket, first_id, FOLLOW_UP, FOLLOW_UP)
             assert follow_up["context_id"] == first["context_id"]
             assert follow_up["user_id"] == USER_ID
-            assert SESSION_ID not in pipeline._interruption_chains
+            assert socket.server.interruption_context.get_ledger(SESSION_ID) is None
 
 
 @pytest.mark.asyncio
-async def test_accepted_request_does_not_recreate_finalized_interruption_chain(monkeypatch, tmp_path):
+async def test_accepted_request_does_not_recreate_finalized_interruption_session(monkeypatch, tmp_path):
     async with connected_voice_app(monkeypatch, tmp_path) as (socket, llm, _):
         pipeline = socket.server.sts
-        accepted_contexts = asyncio.Queue()
+        interruption_context = socket.server.interruption_context
+        accepted_requests = asyncio.Queue()
         resume_request = asyncio.Event()
 
         @pipeline.on_accepted(channels=socket.server.channel)
         async def pause_request(request):
-            accepted_contexts.put_nowait(request.request_context)
+            accepted_requests.put_nowait(request)
             await resume_request.wait()
 
         async with asyncio.timeout(3):
-            assert SESSION_ID in pipeline._interruption_chains
+            assert interruption_context.get_ledger(SESSION_ID) is not None
             await socket.feed(VOICE)
             await socket.feed(SILENCE)
             await socket.wait_for(lambda message: message["type"] == "accepted")
-            request_context = await accepted_contexts.get()
-            assert request_context.track_interruption is True
+            request = await accepted_requests.get()
+            # The recording marked this request as a user turn, with nothing to interrupt yet.
+            assert isinstance(request.metadata[sts_interruption._CAPTURE_KEY], sts_interruption._Capture)
+            assert InterruptionContext.get_interruption(request) is None
 
             await pipeline.finalize(SESSION_ID)
-            assert SESSION_ID not in pipeline._interruption_chains
+            assert interruption_context.get_ledger(SESSION_ID) is None
             resume_request.set()
             llm.release_first_response.set()
             assert await llm.calls.get() == ("Reply to Aki.", FIRST_REQUEST, {"name": "Aki"})
-            assert SESSION_ID not in pipeline._interruption_chains
+            assert interruption_context.get_ledger(SESSION_ID) is None
 
 
 @pytest.mark.asyncio
@@ -1106,8 +1404,7 @@ async def test_client_metadata_cannot_add_interruption_prefix(monkeypatch, tmp_p
                 context_id=first["context_id"],
                 text=FOLLOW_UP,
                 system_prompt_params={"name": "Aki"},
-                metadata={"request_context": {
-                    "track_interruption": True,
+                metadata={sts_interruption._CAPTURE_KEY: {
                     "interruption": {
                         "interrupted_response_transaction_id": first["transaction_id"],
                         "interrupted_response_context_id": first["context_id"],
