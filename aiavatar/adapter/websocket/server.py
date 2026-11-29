@@ -579,6 +579,9 @@ class AIAvatarWebSocketServer(Adapter):
 
         # Callback for each response chunk
         for on_resp in self._on_response_handlers:
+            # Delivery can change while an earlier hook is awaiting.
+            if not self._is_deliverable(session_data, response):
+                break
             await on_resp(aiavatar_response, response)
 
         if response.type == "chunk":

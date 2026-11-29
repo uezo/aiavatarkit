@@ -154,9 +154,10 @@ The browser Stop button and disconnect also stop all audio.
 
 ### Hold the first response audio during user speech
 
-`FirstResponseAudioHold` uses the adapter's existing pre-send response hook.
-`bind(server)` uses the adapter's pipeline and covers every request from the
-adapter's channel, including text input. Binding it twice raises `RuntimeError`.
+`FirstResponseAudioHold` delays the first non-ACK audio chunk of a reply when
+BARGE-IN is enabled and the user starts speaking again. Bind it once to the
+WebSocket server. By default it covers VAD requests with `audio_duration > 0`
+and follow-ups from the [deferred answer scheduler](pipeline.md#deferred-answers).
 
 ```python
 from aiavatar.adapter.barge_in import FirstResponseAudioHold
@@ -164,16 +165,30 @@ from aiavatar.adapter.barge_in import FirstResponseAudioHold
 FirstResponseAudioHold().bind(server)
 ```
 
-To cover only some requests, pass `applies_to`, for example
-`FirstResponseAudioHold(applies_to=lambda request: request.audio_duration > 0)`.
+ACKs pass immediately. The hold has no timeout. When the VAD confirms a
+barge-in, `mute_on_barge_in=True` lets the adapter drop the held answer.
+With `SileroStreamSpeechDetector`, even a short utterance can reach the
+turn-taking gate after recording ends. If the user starts speaking again
+while the gate is deciding, the hold continues through that utterance too.
+The held answer can play once all pending speech is discarded. If the adapter
+accepts a new transaction, it drops the superseded answer. Disabling BARGE-IN
+also releases the hold.
+If microphone frames stop mid-recording, the answer can remain held until
+the session ends or BARGE-IN is disabled.
 
-With BARGE-IN enabled, the helper can delay the first non-ACK audio while the
-VAD is recording. When BARGE-IN is disabled or unset for the session, or the
-VAD is not recording, it adds no delay. Its wait budget is the VAD's
-`on_recording_started_min_duration` minus the speech already recorded. It
-releases when the recording ends or a new turn supersedes it. Expiring the
-budget releases the wait, while the adapter's existing barge-in and
-transaction checks still govern delivery.
+Use `use_invoke_queue=True` to preserve the earlier request and its reply in
+the conversation history available to a correction. The queue worker finishes
+generating and saving the earlier reply before processing the correction, even
+while audio delivery is on hold. With direct invocation (the default), holding
+audio also pauses generation. A correction can reach the LLM before the earlier
+turn is saved, or interrupt it before it can be saved at all. If the history
+is still empty, the correction can start a new conversation.
+
+Pass `applies_to` to replace the default request selection. For example,
+`FirstResponseAudioHold(applies_to=lambda request: request.audio_duration > 0)`
+covers only VAD requests. Keep ordinary client `invoke` requests out of a
+custom selection. The WebSocket receive loop awaits each invoke and can
+process the microphone input needed to settle a hold only after it returns.
 
 ## Response transaction IDs
 
@@ -184,6 +199,8 @@ When a new transaction interrupts the previous one, the synthetic interrupted
 `final` carries the old transaction's ID and `accepted` carries the new one.
 Each transaction ends with one `final`: a transaction that already sent its own
 `final` gets no synthetic one, and no output of the old transaction follows it.
+If a response becomes undeliverable during an `on_response` hook, the server
+skips the remaining hooks for that response.
 
 Session controls such as `connected`, `voiced`, and the session-wide `stop`
 notification may have no transaction ID. Clients also accept older responses

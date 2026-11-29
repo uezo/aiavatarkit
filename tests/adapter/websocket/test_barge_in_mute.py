@@ -78,6 +78,9 @@ class FakePipeline:
     def on_before_llm(self, func=None, *, channels=None):
         return func
 
+    def on_response(self, func, *, channels=None):
+        return func
+
     def on_finalize(self, func):
         return func
 
@@ -300,18 +303,26 @@ async def test_muted_response_closed_by_a_newer_accepted_gets_one_final(make_ser
 
 
 @pytest.mark.asyncio
-async def test_response_muted_while_handlers_run_is_not_sent(make_server):
+@pytest.mark.parametrize("mute_during", ["chunk", "final"])
+async def test_response_muted_while_handlers_run_is_not_sent(make_server, mute_during):
     server, vad, session_data, websocket = make_server()
     await begin(server, "A")
 
     @server.on_response
-    async def barge_in_during_final(aiavatar_response, response):
-        if response.type == "final":
+    async def mute_response(aiavatar_response, response):
+        if response.type == mute_during:
             vad.recording = True
             await vad.barge_in()
 
+    @server.on_response
+    async def later_handler(aiavatar_response, response):
+        pytest.fail(f"Later handler received muted {response.type}")
+
+    if mute_during == "chunk":
+        await server.handle_response(chunk("A", "unheard"))
     await server.handle_response(final("A", "unheard [vision:camera]"))
 
+    assert session_data.active_transaction_id is None
     assert sent(websocket) == [
         ("accepted", "A", None, False),
         ("start", "A", None, False),
@@ -359,6 +370,51 @@ async def test_first_response_audio_hold_leaves_barge_in_to_websocket(make_serve
         ("stop", None, None, False),
         ("final", "A", "", True),
     ]
+
+
+@pytest.mark.asyncio
+async def test_delayed_accepted_hook_preserves_new_turn_audio_hold(make_server):
+    server, vad, _, websocket = make_server()
+    recording = SimpleNamespace(is_recording=False, recording_id="microphone", on_recording_started_triggered=False)
+    vad.recording_sessions = {SESSION_ID: recording}
+    vad.set_session_data(SESSION_ID, "barge_in_enabled", True)
+    previous_paused = asyncio.Event()
+    release_previous = asyncio.Event()
+    answer_ready = asyncio.Event()
+
+    @server.on_response
+    async def pause_previous_acceptance(_message, response):
+        if response.type == "accepted" and response.transaction_id == "B":
+            previous_paused.set()
+            await release_previous.wait()
+        elif response.type == "chunk" and response.transaction_id == "C":
+            answer_ready.set()
+
+    FirstResponseAudioHold().bind(server)
+
+    async def accept_voice(transaction_id):
+        request = STSRequest(session_id=SESSION_ID, transaction_id=transaction_id, audio_duration=0.2,
+                             channel=server.channel)
+        for accepted in server.sts.accepted_handlers:
+            await accepted(request)
+        await begin(server, transaction_id)
+
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        previous = tasks.create_task(accept_voice("B"))
+        await previous_paused.wait()
+        await accept_voice("C")
+        release_previous.set()
+        await previous
+
+        recording.is_recording = True
+        answer = tasks.create_task(server.handle_response(chunk("C", "answer")))
+        await answer_ready.wait()
+        assert not answer.done()
+        assert not any(message[0] == "chunk" for message in sent(websocket))
+        recording.is_recording = False
+        await answer
+
+    assert sent(websocket)[-1] == ("chunk", "C", "answer", False)
 
 
 @pytest.mark.asyncio
