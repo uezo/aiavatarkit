@@ -203,6 +203,28 @@ test("an ordinary stop reports the voiced WAV clips discarded while decoding and
     } finally { await client.stopListening("session"); }
 });
 
+test("WAV playback reports identify clips by the server's audio_id", async () => {
+    const { client, context } = await harness({ autoDecode: false });
+    const socket = client.ws;
+    const clip = (text, audioId) => audio(text, { transaction_id: "transaction", metadata: { audio_id: audioId } });
+    try {
+        socket.receive(clip("再生中。", "playing"));
+        socket.receive(clip("再生待ち。", "queued"));
+        context.decodes[0].complete();
+        await flush();
+        socket.receive({ type: "stop" });
+        await flush();
+        assert.deepEqual(controls(socket).map(message => message.metadata), [
+            {
+                event: "start", playback_id: "playing", transaction_id: "transaction",
+                text: "再生中。", duration_seconds: 4,
+            },
+            { event: "end", playback_id: "playing", completed: false },
+            { event: "discarded", playback_id: "queued", transaction_id: "transaction", text: "再生待ち。" },
+        ]);
+    } finally { await client.stopListening("session"); }
+});
+
 test("start control is sent once after decode and before playback, with no microphone progress metadata", async () => {
     const { client, context, sources, animationFrames, sendInput, order, installContext } = await harness({
         autoDecode: false, install: false,

@@ -133,7 +133,8 @@ export function installPlaybackContext(client) {
                 || typeof message.transaction_id !== "string" || !message.transaction_id.trim()
                 || typeof message.voice_text !== "string" || !message.voice_text.trim()) return;
             send(client.ws, message.session_id, {
-                event: "discarded", transaction_id: message.transaction_id, text: message.voice_text,
+                event: "discarded", playback_id: message.metadata?.audio_id,
+                transaction_id: message.transaction_id, text: message.voice_text,
             });
         } finally {
             previousOnPlaybackDiscarded?.call(client, message);

@@ -413,7 +413,9 @@ class AIAvatarClient {
         return new Promise((resolve, reject) => {
             const playbackState = {
                 message,
-                playbackId: globalThis.crypto?.randomUUID?.()
+                // The server's audio_id; older servers send none.
+                playbackId: message?.metadata?.audio_id
+                    || globalThis.crypto?.randomUUID?.()
                     || `${Date.now()}-${playbackGeneration}-${Math.random().toString(36).slice(2)}`,
                 durationSeconds: 0,
             };

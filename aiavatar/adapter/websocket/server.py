@@ -36,18 +36,21 @@ def iter_audio_responses(response: AIAvatarResponse, wav_data: bytes,
 
     A positive chunk_size is a byte count and must be a multiple of the WAV's
     channels * sample_width. PCM consumers receive one descriptor before the
-    chunks, whose shared audio_id identifies the original audio.
+    chunks. An audio_id in the metadata identifies the original audio, so that
+    clients can report its playback.
     """
+    audio_id = str(uuid4())
     if chunk_size <= 0:
         if debug:
             logger.info(
                 "WebSocket audio: format=wav, session=%s, transaction_id=%s, "
-                "audio_id=None, audio_bytes=%s, chunk_size=0, planned_chunks=1, voice_text_tag=%s",
-                response.session_id, response.transaction_id, len(wav_data),
+                "audio_id=%s, audio_bytes=%s, chunk_size=0, planned_chunks=1, voice_text_tag=%s",
+                response.session_id, response.transaction_id, audio_id, len(wav_data),
                 response.voice_text_tag,
             )
         yield response.model_copy(update={
-            "audio_data": base64.b64encode(wav_data).decode("ascii")
+            "audio_data": base64.b64encode(wav_data).decode("ascii"),
+            "metadata": {**(response.metadata or {}), "audio_id": audio_id},
         })
         return
 
@@ -59,7 +62,6 @@ def iter_audio_responses(response: AIAvatarResponse, wav_data: bytes,
         }
         pcm_data = wav_file.readframes(wav_file.getnframes())
 
-    audio_id = str(uuid4())
     if debug:
         logger.info(
             "WebSocket audio: format=pcm, session=%s, transaction_id=%s, audio_id=%s, "
@@ -103,6 +105,13 @@ class WebSocketSessionData:
         # and the transaction whose remaining output is dropped.
         self.barge_in_active = False
         self.muted_transaction_id: Optional[str] = None
+        # The latest accepted response: whether it blocks barge-in, its audio clips that the
+        # client has not yet reported ended or discarded, and when the server finished it.
+        # When the server controls barge-in, the response holds the user's input until both are done.
+        self.response_transaction_id: Optional[str] = None
+        self.response_blocks_barge_in = False
+        self.unfinished_audio_ids: set[str] = set()
+        self.response_finished_at: Optional[float] = None
 
 
 class AIAvatarWebSocketServer(Adapter):
@@ -150,6 +159,7 @@ class AIAvatarWebSocketServer(Adapter):
         timestamp_timezone: str = "UTC",
         mute_on_barge_in: bool = False,
         barge_in_protected_tags: Optional[List[str]] = None,
+        playback_end_timeout: float = 30.0,
         include_interruption_context: bool = False,
         interruption_spoken_template: str = DEFAULT_SPOKEN_TEMPLATE,
         interruption_before_audio_template: str = DEFAULT_BEFORE_AUDIO_TEMPLATE,
@@ -240,6 +250,9 @@ class AIAvatarWebSocketServer(Adapter):
         # WebSocket processing
         self.response_audio_chunk_size = response_audio_chunk_size
         self.barge_in_protected_tags = list(barge_in_protected_tags or [])
+        # While the server blocks barge-in, seconds after a response finishes before input is
+        # accepted even if the client has not reported all of its audio ended.
+        self.playback_end_timeout = playback_end_timeout
 
         # API Key
         self.api_key = api_key
@@ -274,6 +287,12 @@ class AIAvatarWebSocketServer(Adapter):
         async def on_accepted(request: STSRequest):
             if not self.can_handle(request.session_id):
                 return
+            # Track the new response's playback whatever the setting; _is_input_blocked() checks it.
+            session_data = self.sessions[request.session_id]
+            session_data.response_transaction_id = request.transaction_id
+            session_data.response_blocks_barge_in = request.block_barge_in
+            session_data.unfinished_audio_ids.clear()
+            session_data.response_finished_at = None
             barge_in_enabled = self.sts.vad.get_session_data(request.session_id, "barge_in_enabled")
             if barge_in_enabled is not False:
                 return
@@ -444,6 +463,9 @@ class AIAvatarWebSocketServer(Adapter):
 
         elif request.type == "data":
             audio_data = base64.b64decode(request.audio_data)
+            if self._is_input_blocked(request.session_id):
+                # The same silence that the browser sends while its microphone is muted
+                audio_data = bytes(len(audio_data))
             is_recording = await self.sts.vad.process_samples(audio_data, request.session_id)
             data_session = self.sessions.get(request.session_id)
             if not is_recording and data_session is not None:
@@ -452,11 +474,14 @@ class AIAvatarWebSocketServer(Adapter):
 
         elif request.type == "playback":
             if (
-                self.interruption_context is not None
-                and self.sessions.get(request.session_id) is session_data
+                self.sessions.get(request.session_id) is session_data
                 and self.websockets.get(request.session_id) is websocket
             ):
-                self.interruption_context.handle_playback_event(request.session_id, **(request.metadata or {}))
+                metadata = request.metadata or {}
+                if metadata.get("event") in ("end", "discarded"):
+                    session_data.unfinished_audio_ids.discard(metadata.get("playback_id"))
+                if self.interruption_context is not None:
+                    self.interruption_context.handle_playback_event(request.session_id, **metadata)
 
         elif request.type == "config":
             metadata = request.metadata or {}
@@ -471,12 +496,42 @@ class AIAvatarWebSocketServer(Adapter):
             logger.info(f"WebSocket disconnect for session: {request.session_id}")
             await websocket.close()
 
+    def _is_input_blocked(self, session_id: str) -> bool:
+        """Return whether the server blocks barge-in while the latest response is still playing.
+
+        The server blocks barge-in only for a client that declares barge_in_control "server",
+        when barge-in is disabled or the response sets block_barge_in. The response plays from
+        its accepted until the server has finished it and each of its audio clips has ended or
+        been discarded: the client reports each clip, and a force stop discards every clip sent
+        before it. If a report is missing, the response stops holding the input
+        playback_end_timeout seconds after it finished.
+        """
+        session_data = self.sessions.get(session_id)
+        if session_data is None or session_data.response_transaction_id is None:
+            return False
+        if self.sts.vad.get_session_data(session_id, "barge_in_control") != "server":
+            return False
+        if (not session_data.response_blocks_barge_in
+                and self.sts.vad.get_session_data(session_id, "barge_in_enabled") is not False):
+            return False
+        finished_at = session_data.response_finished_at
+        return finished_at is None or (
+            bool(session_data.unfinished_audio_ids)
+            and monotonic() - finished_at < self.playback_end_timeout
+        )
+
     def _apply_session_config(self, session_id: str, metadata: dict, create_session: bool = False):
         if "barge_in_enabled" in metadata:
             value = bool(metadata.get("barge_in_enabled"))
             self.sts.vad.set_session_data(session_id, "barge_in_enabled", value, create_session=create_session)
             if self.debug:
                 logger.info("Set session config: session=%s, barge_in_enabled=%s", session_id, value)
+        if "barge_in_control" in metadata:
+            # "server" lets the server block barge-in; the client then reports its playback.
+            value = metadata.get("barge_in_control")
+            self.sts.vad.set_session_data(session_id, "barge_in_control", value, create_session=create_session)
+            if self.debug:
+                logger.info("Set session config: session=%s, barge_in_control=%s", session_id, value)
 
     # Response
     async def send_response(self, aiavatar_response: AIAvatarResponse):
@@ -507,6 +562,12 @@ class AIAvatarWebSocketServer(Adapter):
                     return
 
                 for response in batch:
+                    if raw_audio and response.transaction_id == session_data.response_transaction_id:
+                        # The client reports this clip's end or discard by its audio_id.
+                        session_data.unfinished_audio_ids.add(response.metadata["audio_id"])
+                    elif response.type == "stop" and (response.metadata or {}).get("force_stop") is True:
+                        # On a force stop, the client drops every clip sent so far without reporting it.
+                        session_data.unfinished_audio_ids.clear()
                     await websocket.send_text(response.model_dump_json())
                     if (self.sessions.get(session_id) is not session_data
                             or self.websockets.get(session_id) is not websocket):
@@ -527,6 +588,11 @@ class AIAvatarWebSocketServer(Adapter):
         if not session_data:
             logger.warning(f"Session not found for response (WebSocket): {response.session_id}")
             return
+
+        if (response.type in ("final", "error", "canceled") and response.transaction_id
+                and response.transaction_id == session_data.response_transaction_id):
+            # No more audio comes for the response; the clips already sent may still be playing.
+            session_data.response_finished_at = monotonic()
 
         # On accepted: activate the new transaction, then close the old one for the client
         # unless its own final has been sent. The state changes before the write, so output
