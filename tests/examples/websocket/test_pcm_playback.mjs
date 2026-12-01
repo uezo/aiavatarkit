@@ -223,7 +223,7 @@ test("stop cancels active and queued PCM and late fragments cannot restart them"
     assert.equal(client.pcmAudio.size, 0);
     assert.deepEqual(controls().slice(1), [
         { event: "end", playback_id: "first", completed: false },
-        { event: "discarded", transaction_id: "transaction", text: "queued" },
+        { event: "discarded", playback_id: "queued", transaction_id: "transaction", text: "queued" },
     ]);
 });
 
@@ -238,7 +238,7 @@ for (const playbackReached of [false, true]) {
         receive({ type: "stop" });
         assert.equal(sources[0].stopped, true);
         assert.deepEqual(controls(), playbackReached ? [] : [
-            { event: "discarded", transaction_id: "transaction", text: "scheduled" },
+            { event: "discarded", playback_id: "scheduled", transaction_id: "transaction", text: "scheduled" },
         ]);
     });
 }
@@ -272,7 +272,9 @@ test("protected PCM completes across barge-in and the next response", async t =>
     sources[1].end();
     await flush();
     assert.deepEqual(controls().slice(0, 3).map(report => report.event), ["start", "discarded", "end"]);
-    assert.deepEqual(controls()[1], { event: "discarded", transaction_id: "transaction", text: "canceled" });
+    assert.deepEqual(controls()[1], {
+        event: "discarded", playback_id: "canceled", transaction_id: "transaction", text: "canceled",
+    });
     assert.deepEqual(controls()[2], { event: "end", playback_id: "ack", completed: true });
     assert.equal(sources.length, 3);
     assert.equal(client.currentAudioMessage.metadata.audio_id, "next");

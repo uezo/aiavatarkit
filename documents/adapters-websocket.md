@@ -63,7 +63,8 @@ continue receiving on the same connection, without filter-specific handling.
 ## Audio delivery
 
 `response_audio_chunk_size=0` (the default) sends each complete WAV as base64
-`audio_data`. A positive value sends raw PCM in chunks of that many **bytes**:
+`audio_data`, with a unique `metadata.audio_id`. A positive value sends raw PCM
+in chunks of that many **bytes**:
 
 ```python
 aiavatar_app = AIAvatarWebSocketServer(
@@ -114,9 +115,9 @@ total length is known before transmission. See the
 
 With `debug=True`, the server logs one INFO summary per original audio, prefixed
 `WebSocket audio:` with its format, IDs, PCM format, byte/chunk sizes, and `voice_text_tag`.
-For PCM, `audio_id` matches the browser's `playback_id`; `planned_chunks` excludes
+`audio_id` matches the browser's `playback_id`. For PCM, `planned_chunks` excludes
 the descriptor and counts planned chunks, so interruption can reduce the number actually sent.
-WAV reports `audio_id=None` and `planned_chunks=1`; its browser playback ID is generated later.
+WAV reports `planned_chunks=1`.
 `debug=False` emits no audio summaries.
 
 ### Protect an ACK from barge-in
@@ -190,6 +191,33 @@ covers only VAD requests. Keep ordinary client `invoke` requests out of a
 custom selection. The WebSocket receive loop awaits each invoke and can
 process the microphone input needed to settle a hold only after it returns.
 
+### Block barge-in on the server
+
+A client can have the server block barge-in as well by setting
+`barge_in_control` to `"server"` in `start` or `config` metadata, as the
+maintained browser does. The server then ignores the user's audio while a
+response plays when the session sets `barge_in_enabled` to `false` in `start`,
+`config`, or `invoke` metadata, or when the response's `STSRequest` sets
+`block_barge_in` (sent as `block_barge_in` in the `accepted` metadata). From the
+response's `accepted`, the VAD receives silence in place of the microphone
+audio, as the browser itself sends while its microphone is muted. Without
+`barge_in_control: "server"`, the server does not ignore input, and the client
+blocks barge-in itself.
+
+A client that sets `barge_in_control` to `"server"` must report its playback.
+Input is accepted again once the response has finished (`final`, `error`, or
+`canceled`) and the client has reported each of its audio clips ended or
+discarded: a `playback` report with `event: "end"` or `"discarded"` whose
+`playback_id` is the clip's `audio_id`. The maintained browser sends these
+[playback notifications](../examples/websocket/README.md#playback-notifications).
+The server does not wait for clips sent before a `stop` with `force_stop` (sent
+when a guardrail triggers), because the client drops them without reports.
+If a report is missing, input is accepted again once the response has finished
+and `barge_in_block_margin` seconds (default 5) have passed since its audio
+should have finished playing. The server estimates that from the length of each
+WAV clip it sends: a clip plays when it arrives, or after the clips sent before
+it. Audio that is not WAV counts as zero seconds.
+
 ## Response transaction IDs
 
 WebSocket responses expose the pipeline's `transaction_id` as an optional
@@ -205,7 +233,7 @@ skips the remaining hooks for that response.
 Session controls such as `connected`, `voiced`, and the session-wide `stop`
 notification may have no transaction ID. Clients also accept older responses
 without this field. This ID identifies an AI response; it is distinct from the
-browser's per-audio `playback_id` and PCM `audio_id`. The shared browser returns
+per-audio `audio_id`, which the browser reports as `playback_id`. The shared browser returns
 the transaction ID in [playback start notifications](../examples/websocket/README.md#playback-context-for-turn-taking).
 
 ## Context for interruptions
@@ -256,9 +284,10 @@ report. An ACK-only response still has a response `final`, and its spoken audio
 remains available as interruption context after playback ends.
 
 When an ordinary `stop` removes voiced audio before it starts, the browser sends
-a `playback` report with `event: "discarded"`, `transaction_id`, and the clip's
-`voice_text` in `text`. The plugin matches the report to an unplayed clip and
-adds its text to the next LLM user message in the same conversation. It consumes
+a `playback` report with `event: "discarded"`, the clip's `playback_id`,
+`transaction_id`, and the clip's `voice_text` in `text`. The plugin matches the
+report to an unplayed clip and adds its text to the next LLM user message in the
+same conversation. It consumes
 each confirmed cancellation once and processes requests without waiting for a
 report. The note can be retained in LLM history without changing the system
 prompt. Turn-taking gates can ignore `discarded` reports.

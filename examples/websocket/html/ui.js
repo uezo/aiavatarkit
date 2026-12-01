@@ -69,8 +69,10 @@ class AvatarUI {
         this._setupCameraToggle();
         this._setupVolumeControl();
 
+        // The server also blocks barge-in, following the playback reports this page sends.
         this.aiavatar.getStartMetadata = () => ({
-            barge_in_enabled: this.interruptEnabled
+            barge_in_enabled: this.interruptEnabled,
+            barge_in_control: "server"
         });
     }
 
@@ -176,7 +178,8 @@ class AvatarUI {
         this.interruptToggle.addEventListener("change", () => {
             this.interruptEnabled = this.interruptToggle.checked;
             this.aiavatar.sendConfig(this.sessionId, {
-                barge_in_enabled: this.interruptEnabled
+                barge_in_enabled: this.interruptEnabled,
+                barge_in_control: "server"
             });
         });
     }

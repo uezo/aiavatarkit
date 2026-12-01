@@ -67,8 +67,11 @@ def test_complete_audio_mode_preserves_wav_and_metadata():
     assert base64.b64decode(message.audio_data) == wav_data
     assert message.text == "hello"
     assert message.voice_text_tag == "ack"
-    assert message.metadata == {"original": True}
+    assert message.metadata == {"original": True, "audio_id": message.metadata["audio_id"]}
+    assert message.metadata["audio_id"]
+    assert next(iter_audio_responses(response, wav_data, 0)).metadata["audio_id"] != message.metadata["audio_id"]
     assert response.audio_data is None
+    assert response.metadata == {"original": True}
 
 
 @pytest.mark.asyncio
