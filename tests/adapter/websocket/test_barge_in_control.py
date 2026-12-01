@@ -5,7 +5,9 @@ response finishes playing. In-memory fakes only; no providers, models, network, 
 """
 
 import base64
+import io
 import json
+import wave
 
 import pytest
 
@@ -103,10 +105,20 @@ async def accept(server, pipeline, transaction_id, block_barge_in=False):
     ))
 
 
-async def send_clip(server, websocket, transaction_id, text, metadata=None):
+def wav(seconds, sample_rate=100):
+    data = io.BytesIO()
+    with wave.open(data, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(bytes(2 * round(seconds * sample_rate)))
+    return data.getvalue()
+
+
+async def send_clip(server, websocket, transaction_id, text, metadata=None, audio_data=None):
     await server.handle_response(STSResponse(
         type="chunk", session_id=SESSION_ID, transaction_id=transaction_id,
-        text=text, voice_text=text, audio_data=b"audio:" + text.encode(), metadata=metadata or {},
+        text=text, voice_text=text, audio_data=audio_data or b"audio:" + text.encode(), metadata=metadata or {},
     ))
     return websocket.sent_messages[-1].metadata["audio_id"]
 
@@ -165,18 +177,34 @@ async def test_force_stop_releases_clips_that_the_browser_drops_without_reports(
 
 
 @pytest.mark.asyncio
-async def test_missing_playback_report_releases_input_after_timeout(connection, monkeypatch):
+@pytest.mark.parametrize("chunk_size", [0, 100])
+@pytest.mark.parametrize("second_sent_at, released_at", [
+    (101.0, 106.0),  # Queued behind the first clip: 100 + 2 + 3, plus the margin
+    (110.0, 114.0),  # Sent after the first clip ended: 110 + 3, plus the margin
+])
+async def test_missing_playback_report_releases_input_after_estimated_playback_end(
+    connection, monkeypatch, chunk_size, second_sent_at, released_at
+):
     now = [100.0]
     monkeypatch.setattr(server_module, "monotonic", lambda: now[0])
-    server, pipeline, session_data, websocket = connection(playback_end_timeout=5.0)
+    server, pipeline, session_data, websocket = connection(
+        barge_in_block_margin=1.0, response_audio_chunk_size=chunk_size
+    )
     await accept(server, pipeline, "t1")
-    await send_clip(server, websocket, "t1", "Unreported.")
+    await send_clip(server, websocket, "t1", "First.", audio_data=wav(2.0))
+    now[0] = second_sent_at
+    await send_clip(server, websocket, "t1", "Second.", audio_data=wav(3.0))
     await finish(server, "t1")
 
-    now[0] = 104.9
+    now[0] = released_at - 0.1
     assert await is_silenced(server, session_data, websocket)
-    now[0] = 105.0
+    now[0] = released_at
     assert not await is_silenced(server, session_data, websocket)
+
+
+def test_audio_that_is_not_wav_counts_as_zero_seconds():
+    assert server_module.wav_duration(wav(2.0)) == 2.0
+    assert server_module.wav_duration(b"audio:not wav") == 0.0
 
 
 @pytest.mark.asyncio

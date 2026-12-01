@@ -212,9 +212,11 @@ discarded: a `playback` report with `event: "end"` or `"discarded"` whose
 [playback notifications](../examples/websocket/README.md#playback-notifications).
 The server does not wait for clips sent before a `stop` with `force_stop` (sent
 when a guardrail triggers), because the client drops them without reports.
-If a report is missing, input is accepted again `playback_end_timeout` seconds
-(default 30) after the response finished. Choose a value longer than the audio
-that can still be queued when a response finishes.
+If a report is missing, input is accepted again once the response has finished
+and `barge_in_block_margin` seconds (default 5) have passed since its audio
+should have finished playing. The server estimates that from the length of each
+WAV clip it sends: a clip plays when it arrives, or after the clips sent before
+it. Audio that is not WAV counts as zero seconds.
 
 ## Response transaction IDs
 
