@@ -601,7 +601,7 @@ lap.
 | Field | Elapsed at the moment… |
 | --- | --- |
 | `silence_threshold_time` | the silence threshold was reached |
-| `stt_after_threshold_time` | recognition still outstanding at that point finished |
+| `stt_after_threshold_time` | recognition still outstanding at that point had finished, as seen on the next audio chunk |
 | `turn_end_gate_time` | the turn-end gates decided (`turn_end_gate_held` says whether one held) |
 | `stt_time` | speech recognition completed |
 | `stop_response_time` | any previous response had been stopped |

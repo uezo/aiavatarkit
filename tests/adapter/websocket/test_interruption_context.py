@@ -91,6 +91,12 @@ class Socket:
     async def feed(self, pcm):
         await self.send("data", audio_data=base64.b64encode(pcm).decode())
 
+    async def feed_silence(self):
+        # The stream VAD ends the turn on a chunk after the recognition it waits for.
+        await self.feed(SILENCE)
+        await finish_turn_end_recognition(self.server.sts.vad)
+        await self.feed(SILENCE)
+
     def delivered_audio(self):
         return [
             (message["transaction_id"], message["voice_text"]) for message in self.sent if message.get("audio_data")
@@ -103,6 +109,13 @@ class Socket:
                     return message
             self.changed.clear()
             await self.changed.wait()
+
+
+async def finish_turn_end_recognition(vad, session_id=SESSION_ID):
+    """Let the recognition that the stream VAD's turn end waits for finish."""
+    recognition = vad.get_session(session_id).turn_end_recognition
+    if recognition is not None:
+        await recognition
 
 
 @asynccontextmanager
@@ -194,7 +207,7 @@ def fake_playback_clock(monkeypatch):
 
 async def start_first_response(socket, llm):
     await socket.feed(VOICE)
-    await socket.feed(SILENCE)
+    await socket.feed_silence()
     start = await socket.wait_for(lambda message: message["type"] == "start")
     prompt, text, params = await llm.calls.get()
     assert prompt == "Reply to Aki."
@@ -222,7 +235,7 @@ async def trigger_barge_in(socket):
 async def record_follow_up(socket):
     await socket.feed(VOICE)
     await trigger_barge_in(socket)
-    await socket.feed(SILENCE)
+    await socket.feed_silence()
 
 
 async def report_playback_start(socket, transaction_id, playback_id, duration_seconds, *, text=None):
@@ -269,7 +282,7 @@ async def interrupt_during_playback(socket, llm, clock):
     await socket.send("playback", metadata={
         "event": "end", "playback_id": "first-audio", "completed": False,
     })
-    await socket.feed(SILENCE)
+    await socket.feed_silence()
     return transaction_id
 
 
@@ -481,7 +494,7 @@ async def test_spoken_prefix_is_captured_at_recording_onset_after_sts_final(monk
             await report_completed_playback(socket, follow_up_id, is_final=True)
             prior_messages = len(socket.sent)
             await socket.feed(VOICE)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             assert await llm.calls.get() == ("Reply to Aki.", NORMAL_REQUEST, {"name": "Aki"})
             await assert_new_start(socket, follow_up_id, NORMAL_REQUEST, NORMAL_REQUEST, after=prior_messages)
             assert before_llm == [FIRST_REQUEST, text, NORMAL_REQUEST]
@@ -534,7 +547,7 @@ async def test_ack_and_answer_use_same_spoken_template_at_onset(monkeypatch, tmp
                     "event": "end", "transaction_id": first_id,
                     "playback_id": "first-ack", "completed": True,
                 })
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             llm.release_first_response.set()
 
             expected = SPOKEN_TEMPLATE.format(spoken_text=heard, request_text=FOLLOW_UP)
@@ -545,7 +558,7 @@ async def test_ack_and_answer_use_same_spoken_template_at_onset(monkeypatch, tmp
                 message["type"] == "final" and message["transaction_id"] == follow_up["transaction_id"]
             ))
             await socket.feed(VOICE)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             # The follow-up response has not played, so the unfinished audio still supplies context.
             next_request = SPOKEN_TEMPLATE.format(spoken_text=heard_next, request_text=NORMAL_REQUEST)
             assert await llm.calls.get() == ("Reply to Aki.", next_request, {"name": "Aki"})
@@ -575,7 +588,7 @@ async def test_websocket_voice_turn_resumes_deferred_answer_in_same_context(monk
 
         async with asyncio.timeout(3):
             await socket.feed(VOICE)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             start = await socket.wait_for(lambda message: message["type"] == "start")
             first_id = start["transaction_id"]
             ack = await socket.wait_for(lambda message: message.get("voice_text_tag") == "ack")
@@ -633,7 +646,7 @@ async def test_deferred_answer_reaches_client_with_barge_in_disabled(monkeypatch
 
         async with asyncio.timeout(3):
             await socket.feed(VOICE)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             start = await socket.wait_for(lambda message: message["type"] == "start")
             ack = await socket.wait_for(lambda message: message.get("voice_text_tag") == "ack")
             assert ack["transaction_id"] == start["transaction_id"]
@@ -647,6 +660,31 @@ async def test_deferred_answer_reaches_client_with_barge_in_disabled(monkeypatch
             assert answer["voice_text"] == "Visit Kyoto."
             assert answer["audio_data"]
         assert socket.server.sts.vad.get_session_data(SESSION_ID, "barge_in_enabled") is False
+
+
+@pytest.mark.asyncio
+async def test_short_turn_recognized_at_turn_end_is_not_muted(monkeypatch, tmp_path):
+    async with connected_voice_app(monkeypatch, tmp_path, turn_taking_gate=None) as (socket, llm, _):
+        await socket.send("config", metadata={"barge_in_enabled": True})
+        released = asyncio.Event()
+
+        async def recognize(session_id, data):
+            await released.wait()
+            return SpeechRecognitionResult(text=NORMAL_REQUEST)
+
+        socket.server.sts.vad.speech_recognizer = SimpleNamespace(recognize=recognize)
+        async with asyncio.timeout(3):
+            await socket.feed(VOICE)
+            await socket.feed(SILENCE)  # The turn end waits for the whole recording to be recognized.
+            # The recognition and the next chunk finish in the same loop iteration.
+            released.set()
+            await asyncio.create_task(socket.feed(SILENCE))
+            final = await socket.wait_for(lambda message: message["type"] == "final")
+
+        # The recognized text did not start a barge-in mute, so the answer reaches the client.
+        assert not final["metadata"].get("interrupted")
+        assert socket.delivered_audio()
+        assert not socket.connection.barge_in_active
 
 
 @pytest.mark.asyncio
@@ -724,7 +762,7 @@ async def test_short_speech_waits_for_turn_taking_before_first_answer_delivery(
                 llm.release_first_response.set()
                 await first_audio_ready.wait()
 
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             await evaluating_follow_up.wait()
             assert not recording.is_recording
             if not first_audio_before_reset:
@@ -772,7 +810,7 @@ async def test_queued_short_turn_suppresses_old_audio_before_it_can_start(monkey
 
             monkeypatch.setattr(queue, "put", observe_enqueue)
             await socket.feed(VOICE)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             await follow_up_queued.wait()
             # The worker is still generating A. B has passed the gate but cannot start yet.
             assert queue.qsize() == 1
@@ -894,7 +932,7 @@ async def test_discarded_answer_is_reported_once_after_later_playback(monkeypatc
             await report_completed_playback(socket, follow_up_id, is_final=True)
             prior_messages = len(socket.sent)
             await socket.feed(VOICE)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             expected = (
                 "$The following assistant speech was canceled before playback started.\n"
                 f"{FIRST_RESPONSE}\n\n{ADDITIONAL_REQUEST}"
@@ -906,7 +944,7 @@ async def test_discarded_answer_is_reported_once_after_later_playback(monkeypatc
 
             await report_completed_playback(socket, next_turn["transaction_id"], is_final=True)
             await socket.feed(VOICE)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             assert await llm.calls.get() == ("Reply to Aki.", NORMAL_REQUEST, {"name": "Aki"})
             messages = await llm.context_manager.get_histories(first["context_id"])
             assert messages.count({"role": "user", "content": expected}) == 1
@@ -939,8 +977,9 @@ async def test_discarded_audio_does_not_cross_context_or_connection(monkeypatch,
                 vad = socket.server.sts.vad
                 vad.set_session_data(session_id, "system_prompt_params", {"name": "Aki"})
                 vad.set_session_data(session_id, "context_id", context_id)
-                for pcm in (VOICE, SILENCE):
+                for pcm in (VOICE, SILENCE, SILENCE):
                     await other.send("data", session_id=session_id, audio_data=base64.b64encode(pcm).decode())
+                    await finish_turn_end_recognition(vad, session_id)
                 assert await llm.calls.get() == ("Reply to Aki.", FOLLOW_UP, {"name": "Aki"})
                 follow_up = await assert_new_start(other, first["transaction_id"], FOLLOW_UP, FOLLOW_UP)
                 assert follow_up["context_id"] == context_id
@@ -1102,7 +1141,7 @@ async def test_rejected_barge_in_does_not_leave_stale_interruption_context(monke
             assert llm.calls.empty()
 
             await socket.feed(VOICE)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             assert await llm.calls.get() == ("Reply to Aki.", NORMAL_REQUEST, {"name": "Aki"})
             await assert_new_start(socket, first_id, NORMAL_REQUEST, NORMAL_REQUEST)
 
@@ -1140,7 +1179,7 @@ async def test_interruption_excludes_speech_from_replaced_queue_entry(monkeypatc
 
             # The gate admits this shorter turn even though it does not mute A.
             await socket.feed(VOICE)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             second = await enqueued.get()
             assert second.text == FOLLOW_UP
             assert request_queue.qsize() == 1
@@ -1173,7 +1212,7 @@ async def test_interruption_excludes_speech_from_replaced_queue_entry(monkeypatc
             await report_completed_playback(socket, third.transaction_id, is_final=True)
             prior_messages = len(socket.sent)
             await socket.feed(VOICE)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             assert await llm.calls.get() == ("Reply to Aki.", NORMAL_REQUEST, {"name": "Aki"})
             await assert_new_start(socket, third.transaction_id, NORMAL_REQUEST, NORMAL_REQUEST, after=prior_messages)
 
@@ -1207,7 +1246,7 @@ async def test_direct_mode_follow_up_quotes_request_whose_start_is_still_being_d
 
         async with asyncio.timeout(3):
             await socket.feed(VOICE)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             await first_start_held.wait()
 
             # Without the queue, the follow-up runs while the first start is still on its way.
@@ -1245,7 +1284,7 @@ async def test_interruption_combines_processed_requests_before_audio(monkeypatch
                 await report_completed_playback(socket, first_id, is_final=True)
             else:
                 await trigger_barge_in(socket)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             llm.release_first_response.set()
 
             second_text = BEFORE_AUDIO_TEMPLATE.format(previous_request=FIRST_REQUEST, request_text=FOLLOW_UP)
@@ -1376,7 +1415,7 @@ async def test_accepted_request_does_not_recreate_finalized_interruption_session
         async with asyncio.timeout(3):
             assert interruption_context.get_ledger(SESSION_ID) is not None
             await socket.feed(VOICE)
-            await socket.feed(SILENCE)
+            await socket.feed_silence()
             await socket.wait_for(lambda message: message["type"] == "accepted")
             request = await accepted_requests.get()
             # The recording marked this request as a user turn, with nothing to interrupt yet.

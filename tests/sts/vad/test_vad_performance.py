@@ -160,6 +160,9 @@ async def test_silero_stream_records_only_stt_wait_after_threshold(monkeypatch):
     await detector.process_samples(SPEECH_CHUNK, "stream-performance")
     await detector.process_samples(SILENCE_CHUNK, "stream-performance")
     await detector.process_samples(SILENCE_CHUNK, "stream-performance")
+    # The whole recording is recognized without blocking; the next chunk ends the turn.
+    await asyncio.wait_for(detector.get_session("stream-performance").final_recognition, timeout=1)
+    await detector.process_samples(SILENCE_CHUNK, "stream-performance")
     await asyncio.sleep(0)
 
     timing = detected[0]["vad_performance"]
@@ -201,5 +204,9 @@ async def test_silero_stream_does_not_emit_performance_without_recognized_text(m
     await detector.process_samples(SILENCE_CHUNK, "stream-empty-recognition")
     await detector.process_samples(SILENCE_CHUNK, "stream-empty-recognition")
     await asyncio.sleep(0)
+    # A later chunk decides with the empty result.
+    await detector.process_samples(SILENCE_CHUNK, "stream-empty-recognition")
+    await asyncio.sleep(0)
 
     assert detected == []
+    assert detector.get_session("stream-empty-recognition").is_recording is False

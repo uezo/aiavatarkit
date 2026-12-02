@@ -51,6 +51,7 @@ async def test_recording_id_survives_partial_and_is_snapshotted_before_reset(det
     assert session.recording_id == identifier
     for _ in range(4):
         await detector.process_samples(SILENCE, "s")
+        await asyncio.sleep(0)  # Yield as a receive loop does, so recognition can finish.
     assert session.recording_id is None
     await asyncio.sleep(0)
     assert final[0]["recording_id"] == identifier
@@ -92,6 +93,7 @@ async def test_speech_started_callbacks_share_fresh_metadata_for_each_recording(
             await detector.process_samples(VOICE, "s")
             for _ in range(4):
                 await detector.process_samples(SILENCE, "s")
+                await asyncio.sleep(0)  # Yield as a receive loop does, so recognition can finish.
             metadata = await asyncio.wait_for(finalized.get(), timeout=1)
             assert metadata["recording_number"] == recording_number
             assert metadata.get("first_recording") == ("s" if recording_number == 1 else None)
