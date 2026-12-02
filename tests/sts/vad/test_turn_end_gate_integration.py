@@ -87,12 +87,16 @@ async def test_stream_turn_end_gate_holds_until_timeout(monkeypatch):
     await detector.process_samples(speech_chunk, session_id)
     for _ in range(4):
         await detector.process_samples(silence_chunk, session_id)
+        await asyncio.sleep(0)  # Yield as a receive loop does, so recognition can finish.
 
     await asyncio.sleep(0)
     assert detected == []
     assert len(gate.calls) >= 1
     assert detector.get_session(session_id).is_recording is True
 
+    await detector.process_samples(silence_chunk, session_id)
+    # The gate times out, and the turn end waits for the whole recording to be recognized.
+    await asyncio.wait_for(detector.get_session(session_id).final_recognition, timeout=1)
     await detector.process_samples(silence_chunk, session_id)
     await asyncio.sleep(0.05)
 
@@ -125,6 +129,7 @@ async def test_stream_turn_end_gate_receives_recognized_text(monkeypatch):
     await detector.process_samples(speech_chunk, session_id)
     for _ in range(4):
         await detector.process_samples(silence_chunk, session_id)
+        await asyncio.sleep(0)  # Yield as a receive loop does, so recognition can finish.
 
     assert gate.calls
     assert gate.calls[0]["text"] == "こんにちは"
@@ -193,6 +198,7 @@ async def test_stream_max_duration_overrides_gate_hold_without_timeout(monkeypat
     await detector.process_samples(speech_chunk, session_id)
     for _ in range(4):
         await detector.process_samples(silence_chunk, session_id)
+        await asyncio.sleep(0)  # Yield as a receive loop does, so recognition can finish.
     await asyncio.sleep(0.05)
 
     assert len(detected) == 1
@@ -255,6 +261,7 @@ async def test_stream_mute_resets_turn_end_gate_manager(monkeypatch):
     await detector.process_samples(speech_chunk, session_id)
     for _ in range(3):
         await detector.process_samples(silence_chunk, session_id)
+        await asyncio.sleep(0)  # Yield as a receive loop does, so recognition can finish.
 
     session = detector.get_session(session_id)
     assert session.turn_end_gate_hold_active is True
@@ -267,7 +274,7 @@ async def test_stream_mute_resets_turn_end_gate_manager(monkeypatch):
     assert session_id not in detector.turn_end_gate_manager._states
 
 @pytest.mark.asyncio
-async def test_stream_wait_pending_recognition_ignores_cancelled_recognition_task(monkeypatch):
+async def test_stream_cancelled_recognition_task_does_not_hold_turn_end(monkeypatch):
     monkeypatch.setattr(SileroSpeechDetector, "_init_silero_model", fake_init_silero_model)
     detector = SileroStreamSpeechDetector(
         speech_recognizer=DummySpeechRecognizer(),
@@ -281,8 +288,9 @@ async def test_stream_wait_pending_recognition_ignores_cancelled_recognition_tas
 
     session.pending_recognition_task = asyncio.create_task(wait_forever())
     session.pending_recognition_task.cancel()
+    await asyncio.gather(session.pending_recognition_task, return_exceptions=True)
 
-    await detector._wait_pending_recognition_task(session, "in test")
+    assert detector._is_recognition_running(session) is False
     assert session.pending_recognition_task.cancelled()
 
 @pytest.mark.asyncio

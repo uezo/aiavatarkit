@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import logging
 import struct
 import time
@@ -32,6 +33,15 @@ class RecordingSession(SileroRecordingSession):
         self.recognition_sequence: int = 0  # Sequence number for ordering
         # Final speech callbacks can still be running after a recording resets.
         self.pending_speech_tasks: dict[str, asyncio.Task] = {}
+        # The recognition that the turn end waits for, without awaiting it.
+        self.turn_end_recognition: Optional[asyncio.Task] = None
+        self.turn_end_waiting_since: Optional[float] = None
+        # Recognition of the whole recording when no segment was recognized.
+        self.final_recognition: Optional[asyncio.Task] = None
+        # Filtered chunks not processed yet, each with whether it arrived while muted.
+        # They wait while the turn end waits. reset() keeps them, as they follow the
+        # recording that ends.
+        self.pending_samples: deque[tuple[bytes, bool]] = deque()
 
     def reset(self):
         super().reset()
@@ -44,6 +54,8 @@ class RecordingSession(SileroRecordingSession):
         self.segment_fired = False
         self.pending_recognition_task = None
         self.recognition_sequence = 0
+        self.turn_end_recognition = None
+        self.final_recognition = None
 
     def set_speech_recognizer(self, speech_recognizer: SpeechRecognizer) -> None:
         """Set the speech recognizer override for this stream session."""
@@ -231,40 +243,52 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
 
         task.add_done_callback(discard_finished)
 
-    async def _wait_pending_recognition_task(self, session: RecordingSession, context: str):
+    def _is_recognition_running(self, session: RecordingSession) -> bool:
+        """Return True while the latest segment recognition is running."""
         task = session.pending_recognition_task
-        if task is None:
-            return
+        return task is not None and not task.done()
 
-        started_at = (
-            time.perf_counter()
-            if session.silence_threshold_reached_at is not None
-            else None
-        )
+    def _is_current_session(self, session: RecordingSession) -> bool:
+        """Return True while the session is the one in use for its ID, not one that ended."""
+        return self.recording_sessions.get(session.session_id) is session
+
+    def _is_turn_end_waiting(self, session: RecordingSession) -> bool:
+        """Return True while the turn end waits for a recognition."""
+        task = session.turn_end_recognition
+        return task is not None and not task.done()
+
+    def _defer_turn_end(self, session: RecordingSession, recognition: asyncio.Task):
+        """Decide the turn end when the recognition finishes, instead of awaiting it here.
+
+        Until then the state stays as it is: process_samples keeps the chunks after
+        this one pending, so the turn ends on the audio up to this point.
+        """
+        session.turn_end_recognition = recognition
+        session.turn_end_waiting_since = time.perf_counter()
+
+    async def _resume_turn_end(self, session: RecordingSession):
+        """Decide the turn end that waited for a recognition that has finished."""
+        if session.silence_threshold_reached_at is not None:
+            elapsed = time.perf_counter() - session.turn_end_waiting_since
+            session.stt_after_threshold_time = (
+                session.stt_after_threshold_time or 0.0
+            ) + elapsed
+        session.turn_end_recognition = None
+        # Let the tasks that the recognition started, such as on_recording_started
+        # handlers, run before the turn ends, as they did when the turn end awaited it.
+        await asyncio.sleep(0)
+        await self._decide_turn_end(session)
+
+    async def _recognize_final(self, session: RecordingSession, data: bytes) -> Optional[str]:
+        """Recognize the whole recording when no segment was recognized."""
         try:
-            await task
-        except asyncio.CancelledError:
-            current_task = asyncio.current_task()
-            if current_task is not None and current_task.cancelling():
-                raise
-            if self.debug:
-                logger.info(
-                    "Pending recognition task was cancelled while waiting %s: session=%s",
-                    context,
-                    session.session_id
-                )
-        except Exception:
-            logger.error(
-                "Error waiting for pending recognition %s",
-                context,
-                exc_info=True
-            )
-        finally:
-            if started_at is not None:
-                elapsed = time.perf_counter() - started_at
-                session.stt_after_threshold_time = (
-                    session.stt_after_threshold_time or 0.0
-                ) + elapsed
+            result = await self._recognize_audio(session, data)
+            return result.text
+        except Exception as ex:
+            logger.error("Error in final recognition", exc_info=True)
+            if self._is_current_session(session):
+                await self._execute_on_speech_recognition_error(ex, session.session_id)
+            return None
 
     def _mark_silence_threshold_reached(self, session: RecordingSession):
         super()._mark_silence_threshold_reached(session)
@@ -272,8 +296,6 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
             session.stt_after_threshold_time = 0.0
 
     async def _should_end_turn_with_gate(self, session: RecordingSession, recorded_duration: float) -> bool:
-        if self.turn_end_gates and session.pending_recognition_task is not None:
-            await self._wait_pending_recognition_task(session, "before turn-end gate")
         return await super()._should_end_turn_with_gate(
             session,
             recorded_duration,
@@ -289,11 +311,32 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
 
         session = self.get_session(session_id)
 
-        if not samples:
-            # A filter is buffering audio, or this chunk was dropped.
+        # Filters and muting take each chunk as it arrives. The rest takes the chunks in
+        # order, but none while the turn end waits for a recognition, so that the turn ends
+        # on the audio up to that point, as it did when this method awaited the recognition.
+        # A call stops where a recording ends, so that it returns False for that end.
+        if samples:
+            # Empty when a filter is buffering audio, or dropped this chunk.
+            session.pending_samples.append((samples, self.should_mute()))
+        if self._is_turn_end_waiting(session):
             return session.is_recording
+        if session.turn_end_recognition is not None:
+            await self._resume_turn_end(session)
+            if not session.is_recording:
+                return False
+        while session.pending_samples and not self._is_turn_end_waiting(session):
+            was_recording = session.is_recording
+            # Starting a recording clears the volume threshold, which get_session() sets again.
+            self._restore_amplitude_threshold(session)
+            chunk, muted = session.pending_samples.popleft()
+            await self._process_filtered_samples(chunk, muted, session)
+            if was_recording and not session.is_recording:
+                break
+        return session.is_recording
 
-        if self.should_mute():
+    async def _process_filtered_samples(self, samples: bytes, muted: bool, session: RecordingSession) -> bool:
+        session_id = session.session_id
+        if muted:
             self.turn_end_gate_manager.reset_session(session_id, session=session)
             session.reset()
             session.preroll_buffer.clear()
@@ -392,18 +435,26 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
                             await self._check_and_trigger_recording_started(sess)
                     except Exception as ex:
                         logger.error("Error in segment recognition", exc_info=True)
-                        await self._execute_on_speech_recognition_error(ex, sess.session_id)
+                        if self._is_current_session(sess):
+                            await self._execute_on_speech_recognition_error(ex, sess.session_id)
                 session.pending_recognition_task = asyncio.create_task(_run_segment_recognition(segment_data, session, current_seq))
 
             # Check on_recording_started trigger condition (without text, duration-based only)
             await self._check_and_trigger_recording_started(session)
+            await self._decide_turn_end(session)
 
+        return session.is_recording
+
+    async def _decide_turn_end(self, session: RecordingSession) -> bool:
+        """End the turn at max duration or after silence, or defer it to a recognition."""
+        if session.is_recording:
             if session.record_duration >= self.max_duration:
+                if self._is_recognition_running(session):
+                    self._defer_turn_end(session, session.pending_recognition_task)
+                    return session.is_recording
+
                 if self.debug:
                     logger.info(f"Recording max duration reached: {session.record_duration} sec")
-
-                # Wait for pending recognition task to complete
-                await self._wait_pending_recognition_task(session, "at max duration")
 
                 # Use last recognized text if available
                 final_text = session.last_recognized_text
@@ -426,38 +477,36 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
             elif session.silence_duration >= self.silence_duration_threshold:
                 self._mark_silence_threshold_reached(session)
                 recorded_duration = session.record_duration - session.silence_duration
-                if recorded_duration < self.min_duration:
-                    await self._wait_pending_recognition_task(session, "before minimum length check")
+                if self._is_recognition_running(session):
+                    self._defer_turn_end(session, session.pending_recognition_task)
+                    return session.is_recording
                 if (recorded_duration < self.min_duration and
                     len(session.last_recognized_text or "") < self.min_text_length
                 ):
                     if self.debug:
                         logger.info(f"Recording too short: {recorded_duration} sec")
                 else:
-                    if not await self._should_end_turn_with_gate(session, recorded_duration):
-                        return session.is_recording
+                    # The gate has passed already once the final recognition has started.
+                    if session.final_recognition is None:
+                        if not await self._should_end_turn_with_gate(session, recorded_duration):
+                            return session.is_recording
 
-                    if self.debug:
-                        logger.info(f"Recording finished: {recorded_duration} sec")
-
-                    # Wait for pending recognition task to complete
-                    await self._wait_pending_recognition_task(session, "before final recognition")
+                        if self.debug:
+                            logger.info(f"Recording finished: {recorded_duration} sec")
 
                     # Use last recognized text if available, otherwise run final recognition
                     final_text = session.last_recognized_text
                     if final_text is None:
-                        # No segment was recognized, run recognition on full buffer
-                        started_at = time.perf_counter()
-                        try:
-                            result = await self._recognize_audio(session, bytes(session.buffer))
-                            final_text = result.text
-                        except Exception as ex:
-                            logger.error("Error in final recognition", exc_info=True)
-                            await self._execute_on_speech_recognition_error(ex, session.session_id)
-                        finally:
-                            session.stt_after_threshold_time = (
-                                session.stt_after_threshold_time or 0.0
-                            ) + (time.perf_counter() - started_at)
+                        if session.final_recognition is None:
+                            # No segment was recognized, run recognition on full buffer
+                            session.final_recognition = asyncio.create_task(
+                                self._recognize_final(session, bytes(session.buffer))
+                            )
+                            self._defer_turn_end(session, session.final_recognition)
+                            return session.is_recording
+                        # A recognition that ended cancelled has no text, as one that failed.
+                        recognition = session.final_recognition
+                        final_text = None if recognition.cancelled() else recognition.result()
 
                     if final_text:
                         if self._validate_recognized_text:
@@ -482,15 +531,19 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
             session = RecordingSession(session_id, self.preroll_buffer_count, vad_iterator)
             self.recording_sessions[session_id] = session
         self._init_turn_taking_session(session_id)
+        self._restore_amplitude_threshold(session)
+        return session
+
+    def _restore_amplitude_threshold(self, session: RecordingSession):
+        """Set the detector's volume threshold again on a session whose reset() cleared it."""
         if session.amplitude_threshold is None:
             session.amplitude_threshold = self.amplitude_threshold
-        return session
 
     def reset_session_audio_state(self, session_id: str, clear_preroll: bool = True):
         """Reset recording-related audio state while keeping session metadata.
 
-        Unlike reset(), this also clears preroll_buffer, vad_buffer, and
-        cancels any pending recognition tasks. reset() intentionally preserves
+        Unlike reset(), this also clears preroll_buffer, vad_buffer, pending_samples, and
+        cancels the segment recognition in progress. reset() intentionally preserves
         these for continuous recording operation. Use this at turn boundaries
         to prevent residual audio from leaking into the next turn.
         """
@@ -514,6 +567,7 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
 
         session.reset()
         session.vad_buffer.clear()
+        session.pending_samples.clear()
         if clear_preroll:
             session.preroll_buffer.clear()
         if self.debug:
@@ -531,3 +585,10 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
                 dropped_silence_duration,
                 dropped_segment_duration
             )
+
+    def delete_session(self, session_id: str):
+        """Delete the session, with the chunks it keeps."""
+        if session := self.recording_sessions.get(session_id):
+            # A call that is still taking the kept chunks stops after the current one.
+            session.pending_samples.clear()
+        super().delete_session(session_id)

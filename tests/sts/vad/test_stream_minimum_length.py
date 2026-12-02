@@ -77,6 +77,8 @@ async def utterance(detector, voice_frames=1):
         await task
     for _ in range(3):
         await detector.process_samples(SILENCE, "s")
+        await asyncio.sleep(0)  # Let a final recognition finish before the next chunk.
+    await detector.process_samples(SILENCE, "s")  # Decides when a final recognition ran.
     await asyncio.sleep(0)  # Drain recording-started and speech-detected callbacks.
 
 
@@ -121,25 +123,21 @@ async def test_waits_for_pending_partial_before_length_decision(make_detector, t
     await detector.process_samples(VOICE, "s")
     await detector.process_samples(SILENCE, "s")
     await asyncio.wait_for(entered.wait(), timeout=1)
-
-    async def finish():
-        for _ in range(3):
-            await detector.process_samples(SILENCE, "s")
-
-    finishing = asyncio.create_task(finish())
     try:
-        await asyncio.sleep(0)
-        assert not finishing.done()
+        # The chunks return without waiting for the recognition. The turn end waits for it.
+        for _ in range(3):
+            await asyncio.wait_for(detector.process_samples(SILENCE, "s"), timeout=1)
+        assert detector.get_session("s").is_recording
+        assert observed.final == []
         release.set()
-        await asyncio.wait_for(finishing, timeout=1)
+        await asyncio.wait_for(detector.get_session("s").pending_recognition_task, timeout=1)
+        await detector.process_samples(SILENCE, "s")
         await asyncio.sleep(0)
         assert observed.partial == [text]
         assert observed.final == ([(text, pytest.approx(0.1), "s")] if accepted else [])
         assert not detector.get_session("s").is_recording
     finally:
         release.set()
-        finishing.cancel()
-        await asyncio.gather(finishing, return_exceptions=True)
 
 
 @pytest.mark.asyncio

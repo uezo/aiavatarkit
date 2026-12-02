@@ -121,6 +121,26 @@ so far has usually finished while a gate is still deciding, so holding the turn 
 almost nothing. See [Semantic turn end](vad-turn-end.md), and
 [Audio filters](vad-filters.md) for what runs before any of this.
 
+### Waiting for Recognition at the Turn End
+
+`process_samples()` does not block on speech recognition, so audio filters and
+`should_mute` take each chunk as it arrives. When the turn end has to wait for recognition
+(segment recognition still running when the silence threshold or `max_duration` is reached,
+or recognition of the whole recording when no segment produced text), the detector keeps
+the chunks that follow and processes them in order once the turn end is decided. The turn
+end is therefore decided on the audio up to that point, and callbacks such as `on_voiced`
+for the kept chunks run after it. A turn-end gate that runs in the background cannot answer
+before the kept chunks are processed, so speech in them continues the turn, as when the
+user resumes speaking while such a gate is pending.
+
+The turn end is decided on the first chunk that arrives after recognition finishes, so keep
+sending audio, including silence, after the user stops speaking. `reset_session_audio_state()`
+and ending the session drop a turn end that is waiting, together with the kept audio.
+`reset_session_audio_state()` also cancels segment recognition in progress, while recognition
+of the whole recording runs to the end: its text is not used, but an error from it still
+reaches `on_speech_recognition_error`. Ending the session lets recognition finish, but its
+result and error do not reach a client that reconnects with the same session ID.
+
 ### Minimum Input Thresholds
 
 At a silence-based turn end, `SileroStreamSpeechDetector` applies an **OR** condition:

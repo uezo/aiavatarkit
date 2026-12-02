@@ -146,6 +146,9 @@ async def test_partial_stt_uses_same_audio_as_final_recording(monkeypatch):
         pcm_chunk(0),
     ):
         await detector.process_samples(chunk, "same-audio")
+    # The turn end waits for the recognition, and is decided on the next chunk.
+    await asyncio.sleep(0)
+    await detector.process_samples(pcm_chunk(0), "same-audio")
 
     await asyncio.wait_for(recording_received.wait(), timeout=1.0)
 

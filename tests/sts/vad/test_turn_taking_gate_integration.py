@@ -609,27 +609,28 @@ async def test_reconnect_during_pending_recognition_discards_old_input(
     processing = asyncio.create_task(vad.process_samples(b"\x00\x00" * 512, "session"))
     try:
         await asyncio.wait_for(entered.wait(), 1.0)
-        # Recognition may finish after the connection using this ID is closed.
-        assert not processing.done()
+        # The turn end waits for the recognition without holding back the chunk,
+        # and the recognition may finish after the connection using this ID is closed.
+        assert await asyncio.wait_for(processing, 1.0) is True
         vad.delete_session("session")
-        replacement = vad.get_session("reconnected")
+        replacement = vad.get_session("session")
         assert replacement is not recording
         assert original.is_closed
         release.set()
-        assert await asyncio.wait_for(processing, 1.0) is False
-        await asyncio.sleep(0)  # Let the old input reach the gate.
+        await asyncio.wait_for(recognition, 1.0)
+        # The turn end left with the old session, so the reconnected one gets no old input.
+        assert await asyncio.wait_for(vad.process_samples(b"\x00\x00" * 512, "session"), 1.0) is False
+        await asyncio.sleep(0)
         assert seen == []
         assert gate.calls == []
-        assert "Turn Taking Gate: session=session," in caplog.text
-        assert "action=discard, reason=session_missing_or_closed" in caplog.text
-        assert len(recognition_calls) == int(recognized_text is None)
+        assert "action=discard" not in caplog.text
+        assert recognition_calls == []
         assert recognition_errors == []
         assert replacement.last_recognized_text is None
     finally:
         release.set()
         await asyncio.gather(recognition, processing, return_exceptions=True)
         await vad.finalize_session("session")
-        await vad.finalize_session("reconnected")
 
 
 @pytest.mark.asyncio
