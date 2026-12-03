@@ -166,16 +166,18 @@ class InterruptionContext:
         preceding = []
         if interruption is not None and interruption.interrupted_response_context_id == request.context_id:
             if interruption.spoken_text:
+                preceding = _requests_after_audio(chain, interruption, session.ledger)
+            else:
+                preceding = _unanswered_requests(chain, interruption)
+            if preceding:
+                request.text = self.before_audio_template.format(
+                    previous_request="\n".join(text for _, text in preceding),
+                    request_text=request.text,
+                )
+            elif interruption.spoken_text:
                 request.text = self.spoken_template.format(
                     spoken_text=interruption.spoken_text, request_text=request.text,
                 )
-            else:
-                preceding = _unanswered_requests(chain, interruption)
-                if preceding:
-                    request.text = self.before_audio_template.format(
-                        previous_request="\n".join(text for _, text in preceding),
-                        request_text=request.text,
-                    )
             if self.debug and (interruption.spoken_text or preceding):
                 # Name the quoted response so clips with the same text can be told apart in the playback log.
                 logger.info(
@@ -192,6 +194,20 @@ class InterruptionContext:
             request.text = self.discarded_template.format(
                 discarded_text="\n".join(discarded), request_text=request.text,
             )
+
+
+def _requests_after_audio(
+    chain: list[tuple[str, str]], interruption: Interruption, ledger: PlaybackLedger,
+) -> list[tuple[str, str]]:
+    """Return the last turns after the heard audio whose answers have not reached the client.
+
+    Each turn's note quoted the turns before it, so an answer to a later turn covers them too.
+    """
+    heard_transaction_id = interruption.interrupted_response_transaction_id
+    start = len(chain)
+    while start > 0 and ledger.is_unanswered_after(chain[start - 1][0], heard_transaction_id):
+        start -= 1
+    return chain[start:]
 
 
 def _unanswered_requests(chain: list[tuple[str, str]], interruption: Interruption) -> list[tuple[str, str]]:

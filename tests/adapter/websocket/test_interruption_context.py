@@ -1301,6 +1301,54 @@ async def test_interruption_combines_processed_requests_before_audio(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_answers_muted_after_heard_audio_are_quoted_in_order(monkeypatch, tmp_path):
+    clock = fake_playback_clock(monkeypatch)
+
+    async with connected_voice_app(
+        monkeypatch,
+        tmp_path,
+        transcripts=(FIRST_REQUEST, FOLLOW_UP, ADDITIONAL_REQUEST, NORMAL_REQUEST),
+        interruption_before_audio_template=BEFORE_AUDIO_TEMPLATE,
+        interruption_spoken_template=SPOKEN_TEMPLATE,
+    ) as (socket, llm, _):
+        releases = {FOLLOW_UP: asyncio.Event(), ADDITIONAL_REQUEST: asyncio.Event()}
+
+        @socket.server.sts.on_before_llm(channels=socket.server.channel)
+        async def pause_answer(request):
+            if request.recognized_text in releases:
+                await releases[request.recognized_text].wait()
+
+        async with asyncio.timeout(3):
+            # B speaks over A's audio after "AB" has played.
+            first_id = await interrupt_during_playback(socket, llm, clock)
+            second_text = SPOKEN_TEMPLATE.format(spoken_text="AB", request_text=FOLLOW_UP)
+            second = await assert_new_start(socket, first_id, FOLLOW_UP, second_text)
+
+            # C speaks while B's answer is generated, so the barge-in mute drops all of it.
+            prior_messages = len(socket.sent)
+            await record_follow_up(socket)
+            releases[FOLLOW_UP].set()
+            assert await llm.calls.get() == ("Reply to Aki.", second_text, {"name": "Aki"})
+            third_text = BEFORE_AUDIO_TEMPLATE.format(previous_request=FOLLOW_UP, request_text=ADDITIONAL_REQUEST)
+            third = await assert_new_start(
+                socket, second["transaction_id"], ADDITIONAL_REQUEST, third_text, after=prior_messages,
+            )
+
+            # D does the same to C's answer, so both unanswered turns are quoted, oldest first.
+            prior_messages = len(socket.sent)
+            await record_follow_up(socket)
+            releases[ADDITIONAL_REQUEST].set()
+            assert await llm.calls.get() == ("Reply to Aki.", third_text, {"name": "Aki"})
+            fourth_text = BEFORE_AUDIO_TEMPLATE.format(
+                previous_request=f"{FOLLOW_UP}\n{ADDITIONAL_REQUEST}", request_text=NORMAL_REQUEST,
+            )
+            assert await llm.calls.get() == ("Reply to Aki.", fourth_text, {"name": "Aki"})
+            await assert_new_start(socket, third["transaction_id"], NORMAL_REQUEST, fourth_text, after=prior_messages)
+            muted = {second["transaction_id"], third["transaction_id"]}
+            assert not muted & {transaction_id for transaction_id, _ in socket.delivered_audio()}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("during_playback", [False, True], ids=["before-audio", "during-playback"])
 async def test_custom_interruption_templates(monkeypatch, tmp_path, during_playback):
     clock = fake_playback_clock(monkeypatch)

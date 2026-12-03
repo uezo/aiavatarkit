@@ -178,8 +178,10 @@ attributes of the plugin. The WebSocket adapter also accepts them as
 
 - `spoken_template` applies when part of the response had played. It uses
   `{spoken_text}`, the estimated transcript of that audio, and `{request_text}`.
-- `before_audio_template` applies when the response had sent no audio. It uses
-  `{previous_request}`, the unanswered user turns joined by newlines, and
+- `before_audio_template` applies when the response had sent no audio. It also
+  replaces the spoken note when user turns after the played audio have
+  received no answer, for example because a barge-in muted their answers. It
+  uses `{previous_request}`, the unanswered user turns joined by newlines, and
   `{request_text}`.
 - `discarded_template` applies when the client discarded queued speech before
   playing it. It uses `{discarded_text}` and `{request_text}`.
