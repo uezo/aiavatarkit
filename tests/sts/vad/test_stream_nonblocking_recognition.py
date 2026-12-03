@@ -54,6 +54,30 @@ class FailingRecognizer(Recognizer):
         raise OSError("recognition failed")
 
 
+class OneByOneRecognizer(Recognizer):
+    """Hold each recognition until finish() is called for it, so they can end in any order."""
+
+    def __init__(self, *texts):
+        super().__init__(*texts)
+        self.finished = [asyncio.Event() for _ in texts]
+
+    async def recognize(self, session_id, data):
+        finished = self.finished[len(self.inputs)]
+        result = await super().recognize(session_id, data)
+        await finished.wait()
+        return result
+
+    async def finish(self, index):
+        """End the recognition of the call at the index, and wait until it is handled."""
+        self.finished[index].set()
+        await asyncio.wait_for(self.tasks[index], timeout=1)
+
+    def release(self):
+        super().release()
+        for finished in self.finished:
+            finished.set()
+
+
 class TextRecordingGate(TurnEndGate):
     def __init__(self):
         self.texts = []
@@ -594,3 +618,44 @@ async def test_whole_recording_recognition_left_running_is_not_used(make_detecto
     await asyncio.sleep(0)
 
     assert detector.final == [("次の発話", pytest.approx(0.1))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", [
+    "turn end", "reset_session", "reset_session_audio_state", "mute", "delete_session", "finalize_session",
+])
+async def test_segment_recognition_left_running_is_not_used_by_the_next_recording(make_detector, ending):
+    recognizer = OneByOneRecognizer("古い発話", "古い発話の続き", "次の発話")
+    detector = make_detector(recognizer)
+    partial = []
+
+    @detector.on_speech_detecting
+    async def on_partial(text, session):
+        partial.append(text)
+
+    for chunk in (VOICE, SILENCE, VOICE, SILENCE):  # Two segments start two recognitions.
+        await feed(detector, chunk)
+    await until(lambda: len(recognizer.inputs) == 2)
+    await recognizer.finish(1)  # The turn end waits only for the later one, which ends first.
+    if ending == "turn end":
+        assert await feed(detector, SILENCE) is False
+    elif ending == "mute":
+        detector.should_mute = lambda: True
+        await feed(detector, SILENCE)
+        detector.should_mute = lambda: False
+    else:
+        ended = getattr(detector, ending)("s")
+        if ending == "finalize_session":
+            await ended
+
+    for chunk in (VOICE, SILENCE):  # The next recording on the same session ID starts its own.
+        await feed(detector, chunk)
+    await until(lambda: len(recognizer.inputs) == 3)
+    await recognizer.finish(2)
+    await recognizer.finish(0)  # The earlier one of the recording that ended finishes last.
+    assert await feed(detector, SILENCE) is False
+    await asyncio.sleep(0)
+
+    assert partial == ["古い発話の続き", "次の発話"]
+    ended_turn = [("古い発話の続き", pytest.approx(0.3))] if ending == "turn end" else []
+    assert detector.final == ended_turn + [("次の発話", pytest.approx(0.1))]

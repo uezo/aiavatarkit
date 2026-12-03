@@ -619,6 +619,7 @@ async def test_segment_tracking_reset_on_session_reset(detector, stt_wav_path):
     assert segment_duration_captured > 0, "Segment buffer should have been populated during recording"
 
     # Reset session
+    sequence = session.recognition_sequence
     detector.reset_session(session_id)
     session = detector.get_session(session_id)
 
@@ -629,7 +630,8 @@ async def test_segment_tracking_reset_on_session_reset(detector, stt_wav_path):
     assert session.segment_silence_duration == 0
     assert session.segment_fired is False
     assert session.pending_recognition_task is None
-    assert session.recognition_sequence == 0
+    # Counts on, so that a recognition still running is never taken for the latest one
+    assert session.recognition_sequence > sequence
 
 
 def test_session_inherits_from_silero_session():
