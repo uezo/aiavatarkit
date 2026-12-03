@@ -53,7 +53,9 @@ class RecordingSession(SileroRecordingSession):
         self.segment_silence_duration = 0
         self.segment_fired = False
         self.pending_recognition_task = None
-        self.recognition_sequence = 0
+        # Count on instead of back to 0. A segment recognition still running for the recording
+        # that ends keeps a smaller number, so it is never taken for the latest one again.
+        self.recognition_sequence += 1
         self.turn_end_recognition = None
         self.final_recognition = None
 
@@ -543,7 +545,7 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
         """Reset recording-related audio state while keeping session metadata.
 
         Unlike reset(), this also clears preroll_buffer, vad_buffer, pending_samples, and
-        cancels the segment recognition in progress. reset() intentionally preserves
+        cancels the latest segment recognition in progress. reset() intentionally preserves
         these for continuous recording operation. Use this at turn boundaries
         to prevent residual audio from leaking into the next turn.
         """

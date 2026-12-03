@@ -134,12 +134,15 @@ before the kept chunks are processed, so speech in them continues the turn, as w
 user resumes speaking while such a gate is pending.
 
 The turn end is decided on the first chunk that arrives after recognition finishes, so keep
-sending audio, including silence, after the user stops speaking. `reset_session_audio_state()`
-and ending the session drop a turn end that is waiting, together with the kept audio.
-`reset_session_audio_state()` also cancels segment recognition in progress, while recognition
-of the whole recording runs to the end: its text is not used, but an error from it still
-reaches `on_speech_recognition_error`. Ending the session lets recognition finish, but its
-result and error do not reach a client that reconnects with the same session ID.
+sending audio, including silence, after the user stops speaking. The turn end waits only for
+the latest segment recognition; an earlier one that finishes after the recording has ended
+is not used, so neither `on_speech_detecting` nor the next recording gets its text.
+`reset_session_audio_state()` and ending the session drop a turn end that is waiting,
+together with the kept audio. `reset_session_audio_state()` also cancels the latest segment
+recognition in progress, while earlier segment recognition and recognition of the whole
+recording run to the end: their text is not used, but an error from them still reaches
+`on_speech_recognition_error`. Ending the session lets recognition finish, but its result and
+error do not reach a client that reconnects with the same session ID.
 
 ### Minimum Input Thresholds
 
