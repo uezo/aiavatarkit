@@ -297,6 +297,11 @@ plugin captures that response's transaction ID and the last transaction that
 sent audio or an ordinary `final`. It uses those IDs to recover the unanswered
 text of earlier requests that reached processing. A request replaced while
 waiting in the queue is discarded. A normal new turn starts a fresh chain.
+When user turns after the played audio have received no answer, for example
+because a barge-in muted their answers, the note quotes those turns instead of
+the spoken prefix. An answer to a later turn also counts for the earlier turns
+that its note quoted. Whether an answer reached the client is checked when the
+new request starts.
 
 The notes apply to the accepted recording in the same connection and
 conversation. Use a fresh `session_id` for every WebSocket session, including

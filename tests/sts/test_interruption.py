@@ -1,7 +1,10 @@
 """Exercise InterruptionContext with a fake pipeline. No providers, files, or network."""
 
+from types import SimpleNamespace
+
 import pytest
 
+from aiavatar.sts import playback as sts_playback
 from aiavatar.sts.interruption import InterruptionContext
 from aiavatar.sts.models import STSRequest, STSResponse
 
@@ -113,6 +116,128 @@ async def test_before_audio_note_quotes_the_recognized_text_of_unanswered_turns(
     )
     await sts.run_hooks(second)
     assert second.text == "Pending [Plan a trip.] Add lunch."
+
+
+def open_context(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(sts_playback, "monotonic", lambda: clock.now)
+    sts = FakePipeline()
+    active = {}
+    context = InterruptionContext(
+        get_active_transaction_id=active.get,
+        spoken_template="Heard [{spoken_text}] {request_text}",
+        before_audio_template="Pending [{previous_request}] {request_text}",
+    )
+    context.bind(sts)
+    context.open_session(SESSION)
+    return sts, context, active, clock
+
+
+def start_response(context, active, transaction_id):
+    context.observe(STSResponse(type="start", session_id=SESSION, context_id=CONTEXT, transaction_id=transaction_id))
+    active[SESSION] = transaction_id
+
+
+def send_audio(context, transaction_id, text, *, ack=False):
+    context.observe(STSResponse(
+        type="chunk", session_id=SESSION, transaction_id=transaction_id, voice_text=text, audio_data=b"voice",
+    ))
+    if not ack:
+        context.mark_answered(SESSION, transaction_id)
+
+
+def play(context, clock, transaction_id, text, *, at):
+    # One character per second.
+    clock.now = at
+    context.handle_playback_event(
+        SESSION, event="start", playback_id=transaction_id, transaction_id=transaction_id,
+        text=text, duration_seconds=len(text),
+    )
+
+
+async def user_turn(sts, transaction_id, text, metadata):
+    request = STSRequest(
+        session_id=SESSION, context_id=CONTEXT, transaction_id=transaction_id,
+        text=text, recognized_text=text, metadata=metadata,
+    )
+    await sts.before_start(request)
+    return request.text
+
+
+async def speak_over_first_answer(monkeypatch):
+    """B starts speaking one second into A's answer, which stops a second later."""
+    sts, context, active, clock = open_context(monkeypatch)
+    assert await user_turn(sts, "A", "a?", capture(sts)) == "a?"
+    start_response(context, active, "A")
+    send_audio(context, "A", "AAAA")
+    play(context, clock, "A", "AAAA", at=10)
+    clock.now = 11
+    onset = capture(sts)
+    clock.now = 12
+    context.handle_playback_event(SESSION, event="end", playback_id="A", completed=False)
+    assert await user_turn(sts, "B", "b?", onset) == "Heard [A] b?"
+    return sts, context, active, clock
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("onset_before_start", [True, False], ids=["onset-before-start", "onset-after-start"])
+async def test_turns_without_answers_after_heard_audio_replace_spoken_note(monkeypatch, onset_before_start):
+    sts, context, active, _ = await speak_over_first_answer(monkeypatch)
+    # C can start speaking before B's response starts. A barge-in mute then drops B's whole answer.
+    if onset_before_start:
+        onset = capture(sts)
+        start_response(context, active, "B")
+    else:
+        start_response(context, active, "B")
+        onset = capture(sts)
+    assert await user_turn(sts, "C", "c?", onset) == "Pending [b?] c?"
+
+    start_response(context, active, "C")
+    assert await user_turn(sts, "D", "d?", capture(sts)) == "Pending [b?\nc?] d?"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("played", "heard"), [(True, "CC"), (False, "AA")], ids=["played", "not-played"])
+async def test_spoken_note_returns_after_a_later_answer_is_sent(monkeypatch, played, heard):
+    sts, context, active, clock = await speak_over_first_answer(monkeypatch)
+    start_response(context, active, "B")
+    assert await user_turn(sts, "C", "c?", capture(sts)) == "Pending [b?] c?"
+
+    # C's answer covers both requests. D speaks over it, or before the client reports its playback.
+    start_response(context, active, "C")
+    send_audio(context, "C", "CCCC")
+    if played:
+        play(context, clock, "C", "CCCC", at=20)
+        clock.now = 22
+    assert await user_turn(sts, "D", "d?", capture(sts)) == f"Heard [{heard}] d?"
+
+
+@pytest.mark.asyncio
+async def test_answer_sent_before_the_turn_starts_keeps_spoken_note(monkeypatch):
+    sts, context, active, _ = await speak_over_first_answer(monkeypatch)
+    start_response(context, active, "B")
+    onset = capture(sts)
+    # B's answer reached the client before the barge-in mute. Answers are checked when C starts.
+    send_audio(context, "B", "BBBB")
+    assert await user_turn(sts, "C", "c?", onset) == "Heard [AA] c?"
+
+
+@pytest.mark.asyncio
+async def test_resumed_answer_keeps_spoken_note_without_quoting_its_request(monkeypatch):
+    sts, context, active, clock = open_context(monkeypatch)
+    assert await user_turn(sts, "Q", "q?", capture(sts)) == "q?"
+    # A deferred answer sends only an ACK and an ordinary final.
+    start_response(context, active, "Q")
+    send_audio(context, "Q", "OK", ack=True)
+    context.observe(STSResponse(type="final", session_id=SESSION, transaction_id="Q"))
+    context.mark_answered(SESSION, "Q")
+
+    # The resumed answer has no user turn of its own, and D speaks over it.
+    start_response(context, active, "R")
+    send_audio(context, "R", "RRRR")
+    play(context, clock, "R", "RRRR", at=30)
+    clock.now = 32
+    assert await user_turn(sts, "D", "d?", capture(sts)) == "Heard [RR] d?"
 
 
 @pytest.mark.asyncio

@@ -71,6 +71,16 @@ class PlaybackLedger:
             response.answered = True
             self._last_answered = (response.context_id, transaction_id)
 
+    def is_unanswered_after(self, transaction_id: str, earlier_transaction_id: str) -> bool:
+        """Return whether a response started after another one and the client has received no answer from it."""
+        order = list(self._responses)
+        response = self._responses.get(transaction_id)
+        return (
+            response is not None and not response.answered
+            and earlier_transaction_id in self._responses
+            and order.index(earlier_transaction_id) < order.index(transaction_id)
+        )
+
     def observe(self, response: STSResponse):
         transaction_id = response.transaction_id
         if not transaction_id:
