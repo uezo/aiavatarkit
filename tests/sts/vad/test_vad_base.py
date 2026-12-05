@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import logging
 
 import pytest
 
@@ -84,6 +85,7 @@ async def test_speech_detected_results_keep_registration_order(result):
 
 @pytest.mark.asyncio
 async def test_speech_detected_exception_still_reaches_later_handlers(caplog):
+    caplog.set_level(logging.ERROR, logger="aiavatar.sts.vad.base")
     vad = SpeechDetectorDummy()
     seen = []
 

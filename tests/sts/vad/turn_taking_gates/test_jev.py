@@ -185,6 +185,8 @@ async def test_http_errors_and_redirects_allow_turn_without_following(status, ca
 
 @pytest.mark.asyncio
 async def test_transport_error_does_not_log_exception_content(caplog):
+    caplog.set_level(logging.WARNING, logger="aiavatar.sts.vad.turn_taking_gates.jev")
+
     def respond(request):
         raise httpx.ConnectError("secret-exception-test-key", request=request)
 

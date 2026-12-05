@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -164,6 +165,8 @@ async def test_invalid_activity_results_block_even_a_literal_match(invalid):
 
 @pytest.mark.asyncio
 async def test_callback_errors_fail_closed_without_exposing_content(caplog):
+    caplog.set_level(logging.WARNING, logger="aiavatar.sts.vad.turn_taking_gates.wakeword")
+
     async def activity(session_id):
         raise RuntimeError("private-transcript-and-secret")
 
