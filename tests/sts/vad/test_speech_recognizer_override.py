@@ -143,6 +143,7 @@ async def test_pipeline_finalize_keeps_batch_override_until_user_clears_it():
     pipeline.stt = default
     pipeline.vad = FinalizableVAD()
     pipeline._speech_recognizer_overrides = {"session": override}
+    pipeline._on_finalize_handlers = []
 
     await pipeline.finalize("session")
 

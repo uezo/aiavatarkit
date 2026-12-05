@@ -8,6 +8,7 @@ from pathlib import Path
 from aiavatar.sts.vad.stream import SileroStreamSpeechDetector, RecordingSession
 from aiavatar.sts.stt.base import SpeechRecognitionResult
 from aiavatar.sts.stt.azure import AzureSpeechRecognizer
+from _stream_vad_helpers import VOICE, OTHER_VOICE, SILENCE, OneByOneRecognizer, make_detector, feed, until
 from _turn_end_gate_helpers import fake_init_silero_model
 
 
@@ -159,6 +160,7 @@ async def test_partial_stt_uses_same_audio_as_final_recording(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not (AZURE_API_KEY and AZURE_REGION), reason="Requires Azure Speech credentials")
 async def test_process_samples_speech_detection_with_text(detector, stt_wav_path):
     """
     Test that when speech is detected, Azure recognizes the text
@@ -183,17 +185,14 @@ async def test_process_samples_speech_detection_with_text(detector, stt_wav_path
             await detector.process_samples(chunk, session_id)
             await asyncio.sleep(0.01)
 
-    # Send silence to trigger end of speech detection
-    silence_chunk = b'\x00' * chunk_size
-    for _ in range(20):  # 2 seconds of silence
-        await detector.process_samples(silence_chunk, session_id)
-        await asyncio.sleep(0.01)
+    # A chunk after recognition finishes triggers the final callback.
+    async def send_silence_until_detected():
+        silence_chunk = b'\x00' * chunk_size
+        while not detector._detected_results:
+            await detector.process_samples(silence_chunk, session_id)
+            await asyncio.sleep(0.1)  # Pace each 100 ms chunk as in a live stream.
 
-    # Wait for callback to complete
-    await asyncio.sleep(0.5)
-
-    # Check results
-    assert len(detector._detected_results) >= 1, "No speech detected"
+    await asyncio.wait_for(send_silence_until_detected(), timeout=20)
     result = detector._detected_results[0]
     assert result["text"] is not None and len(result["text"]) > 0, "No text recognized"
     assert "こんにちは" in result["text"], f"Expected 'こんにちは', got: {result['text']}"
@@ -251,93 +250,38 @@ async def test_on_speech_detecting_callback(detector, stt_wav_path):
     detector.delete_session(session_id)
 
 
-@pytest.mark.asyncio
-async def test_validate_recognized_text_rejects_invalid(detector, stt_wav_path):
-    """
-    Test that validate_recognized_text can reject text and prevent on_speech_detected.
-    NOTE: This test actually calls Azure's Speech-to-Text API and consumes credits.
-    """
+async def run_validated_turn(make_detector, rejection):
+    recognizer = OneByOneRecognizer("こんにちは")
+    detector = make_detector(recognizer)
     validation_calls = []
 
     @detector.validate_recognized_text
-    def validate_text(text: str):
+    def validate_text(text):
         validation_calls.append(text)
-        # Reject all text
-        return "Rejected for testing"
+        return rejection
 
-    session_id = "test_validation"
-
-    # Load WAV file
-    with wave.open(str(stt_wav_path), 'rb') as wav_file:
-        wave_data = wav_file.readframes(wav_file.getnframes())
-
-    chunk_size = 3200
-
-    # Send speech audio
-    for i in range(0, len(wave_data), chunk_size):
-        chunk = wave_data[i:i + chunk_size]
-        if chunk:
-            await detector.process_samples(chunk, session_id)
-            await asyncio.sleep(0.01)
-
-    # Send silence to end recording
-    silence_chunk = b'\x00' * chunk_size
-    for _ in range(20):
-        await detector.process_samples(silence_chunk, session_id)
-        await asyncio.sleep(0.01)
-
-    await asyncio.sleep(0.5)
-
-    # Validation should have been called
-    assert len(validation_calls) >= 1, "validate_recognized_text was not called"
-
-    # But on_speech_detected should NOT have been called
-    assert len(detector._detected_results) == 0, "on_speech_detected should not be called when validation rejects"
+    for chunk in (VOICE, SILENCE, SILENCE):
+        await feed(detector, chunk)
+    await recognizer.finish(0)
+    assert validation_calls == []
+    assert await feed(detector, SILENCE) is False
+    # Join any callbacks the turn scheduled, including an unexpected one on rejection.
+    await asyncio.gather(*detector.get_session("s").pending_speech_tasks.values())
+    return validation_calls, [text for text, _ in detector.final]
 
 
 @pytest.mark.asyncio
-async def test_validate_recognized_text_allows_valid(detector, stt_wav_path):
-    """
-    Test that validate_recognized_text allows valid text to proceed.
-    NOTE: This test actually calls Azure's Speech-to-Text API and consumes credits.
-    """
-    validation_calls = []
+async def test_validate_recognized_text_rejects_invalid(make_detector):
+    validated, detected = await run_validated_turn(make_detector, "Rejected for testing")
+    assert validated == ["こんにちは"]
+    assert detected == []
 
-    @detector.validate_recognized_text
-    def validate_text(text: str):
-        validation_calls.append(text)
-        # Allow all text (return None)
-        return None
 
-    session_id = "test_validation_allow"
-
-    # Load WAV file
-    with wave.open(str(stt_wav_path), 'rb') as wav_file:
-        wave_data = wav_file.readframes(wav_file.getnframes())
-
-    chunk_size = 3200
-
-    # Send speech audio
-    for i in range(0, len(wave_data), chunk_size):
-        chunk = wave_data[i:i + chunk_size]
-        if chunk:
-            await detector.process_samples(chunk, session_id)
-            await asyncio.sleep(0.01)
-
-    # Send silence
-    silence_chunk = b'\x00' * chunk_size
-    for _ in range(20):
-        await detector.process_samples(silence_chunk, session_id)
-        await asyncio.sleep(0.01)
-
-    await asyncio.sleep(0.5)
-
-    # Validation should have been called
-    assert len(validation_calls) >= 1
-
-    # on_speech_detected should have been called
-    assert len(detector._detected_results) >= 1
-    assert "こんにちは" in detector._detected_results[0]["text"]
+@pytest.mark.asyncio
+async def test_validate_recognized_text_allows_valid(make_detector):
+    validated, detected = await run_validated_turn(make_detector, None)
+    assert validated == ["こんにちは"]
+    assert detected == ["こんにちは"]
 
 
 @pytest.mark.asyncio
@@ -544,43 +488,31 @@ async def test_silence_only_no_detection(detector):
 
 
 @pytest.mark.asyncio
-async def test_multiple_sessions(detector, stt_wav_path):
-    """
-    Test handling multiple concurrent sessions.
-    NOTE: This test actually calls Azure's Speech-to-Text API and consumes credits.
-    """
-    session_ids = ["session_1", "session_2"]
+async def test_multiple_sessions(make_detector):
+    recognizer = OneByOneRecognizer("最初", "次")
+    detector = make_detector(recognizer)
+    results = []
 
-    # Load WAV file
-    with wave.open(str(stt_wav_path), 'rb') as wav_file:
-        wave_data = wav_file.readframes(wav_file.getnframes())
+    @detector.on_speech_detected
+    async def on_final(audio, text, metadata, duration, session_id):
+        results.append((session_id, text))
 
-    chunk_size = 3200
+    for session_id, voice in (("session_1", VOICE), ("session_2", OTHER_VOICE)):
+        await feed(detector, voice, session_id)
+        await feed(detector, SILENCE, session_id)
+        await feed(detector, SILENCE, session_id)
 
-    # Send audio for both sessions
-    for i in range(0, len(wave_data), chunk_size):
-        chunk = wave_data[i:i + chunk_size]
-        if chunk:
-            for session_id in session_ids:
-                await detector.process_samples(chunk, session_id)
-            await asyncio.sleep(0.01)
+    # Completing the second recognition must not advance the first session.
+    await recognizer.finish(1)
+    assert await feed(detector, SILENCE, "session_1") is True
+    assert await feed(detector, SILENCE, "session_2") is False
+    await until(lambda: results)
+    assert results == [("session_2", "次")]
 
-    # Send silence
-    silence_chunk = b'\x00' * chunk_size
-    for _ in range(20):
-        for session_id in session_ids:
-            await detector.process_samples(silence_chunk, session_id)
-        await asyncio.sleep(0.01)
-
-    await asyncio.sleep(0.5)
-
-    # Both sessions should have detected speech
-    results_by_session = {r["session_id"]: r for r in detector._detected_results}
-
-    for session_id in session_ids:
-        assert session_id in results_by_session, f"No result for session {session_id}"
-        result = results_by_session[session_id]
-        assert "こんにちは" in result["text"], f"Expected 'こんにちは' for {session_id}, got: {result['text']}"
+    await recognizer.finish(0)
+    assert await feed(detector, SILENCE, "session_1") is False
+    await until(lambda: len(results) == 2)
+    assert results == [("session_2", "次"), ("session_1", "最初")]
 
 
 @pytest.mark.asyncio
@@ -697,44 +629,37 @@ def test_detector_inherits_from_silero_detector(speech_recognizer):
 
 
 @pytest.mark.asyncio
-async def test_process_stream(detector, stt_wav_path):
-    """
-    Test stream processing via process_stream.
-    NOTE: This test actually calls Azure's Speech-to-Text API and consumes credits.
-    """
-    session_id = "test_stream"
+async def test_process_stream(make_detector):
+    recognizer = OneByOneRecognizer("こんにちは")
+    detector = make_detector(recognizer)
 
-    # Load WAV file
-    with wave.open(str(stt_wav_path), 'rb') as wav_file:
-        wave_data = wav_file.readframes(wav_file.getnframes())
+    async def audio_stream():
+        for chunk in (VOICE, SILENCE, SILENCE):
+            yield chunk
+        await recognizer.finish(0)
+        yield SILENCE  # Finalize the turn before EOF.
+        await until(lambda: detector.final)
 
-    chunk_size = 3200
+    await asyncio.wait_for(detector.process_stream(audio_stream(), "s"), timeout=1)
+    assert detector.final == [("こんにちは", pytest.approx(0.1))]
+    assert "s" not in detector.recording_sessions
 
-    async def async_audio_stream():
-        # Send speech audio
-        for i in range(0, len(wave_data), chunk_size):
-            chunk = wave_data[i:i + chunk_size]
-            if chunk:
-                yield chunk
-                await asyncio.sleep(0.01)
 
-        # Send silence
-        silence_chunk = b'\x00' * chunk_size
-        for _ in range(20):
-            yield silence_chunk
-            await asyncio.sleep(0.01)
+@pytest.mark.asyncio
+async def test_process_stream_eof_drops_pending_turn(make_detector):
+    recognizer = OneByOneRecognizer("こんにちは")
+    detector = make_detector(recognizer)
 
-    await detector.process_stream(async_audio_stream(), session_id)
+    async def audio_stream():
+        for chunk in (VOICE, SILENCE, SILENCE):
+            yield chunk
+        pending = detector.get_session("s").turn_end_recognition
+        assert pending is not None and not pending.done()
 
-    await asyncio.sleep(0.5)
-
-    # Check results
-    assert len(detector._detected_results) >= 1, "No speech detected in stream"
-    result = detector._detected_results[0]
-    assert "こんにちは" in result["text"], f"Expected 'こんにちは', got: {result['text']}"
-
-    # Session should be deleted after stream
-    assert session_id not in detector.recording_sessions
+    await asyncio.wait_for(detector.process_stream(audio_stream(), "s"), timeout=1)
+    assert "s" not in detector.recording_sessions
+    await recognizer.finish(0)
+    assert detector.final == []
 
 
 @pytest.mark.asyncio
@@ -963,36 +888,16 @@ async def test_recognition_sequence_ordering(stt_wav_path, speech_recognizer):
 
 
 @pytest.mark.asyncio
-async def test_process_samples_return_value(detector, stt_wav_path):
-    """
-    Test that process_samples returns correct boolean value indicating recording status.
-    """
-    session_id = "test_return_value"
-
-    # Load WAV file
-    with wave.open(str(stt_wav_path), 'rb') as wav_file:
-        wave_data = wav_file.readframes(wav_file.getnframes())
-
-    chunk_size = 3200
-
-    # Start recording with speech
-    chunk = wave_data[:chunk_size * 3]
-    is_recording = await detector.process_samples(chunk, session_id)
-    assert is_recording is True, "Should return True when recording starts"
-
-    # Continue recording
-    more_chunk = wave_data[chunk_size * 3:chunk_size * 6]
-    is_recording = await detector.process_samples(more_chunk, session_id)
-    assert is_recording is True, "Should return True while recording continues"
-
-    # Stop with silence
-    silence_chunk = b'\x00' * chunk_size
-    for _ in range(15):
-        is_recording = await detector.process_samples(silence_chunk, session_id)
-        await asyncio.sleep(0.01)
-
-    # After silence, recording should have stopped
-    assert is_recording is False, "Should return False after recording stops"
+async def test_process_samples_return_value(make_detector):
+    recognizer = OneByOneRecognizer("こんにちは")
+    detector = make_detector(recognizer)
+    assert await feed(detector, SILENCE) is False
+    assert await feed(detector, VOICE) is True
+    assert await feed(detector, VOICE) is True
+    assert await feed(detector, SILENCE) is True
+    assert await feed(detector, SILENCE) is True  # Waiting for recognition at the threshold.
+    await recognizer.finish(0)
+    assert await feed(detector, SILENCE) is False
 
 
 @pytest.mark.asyncio
