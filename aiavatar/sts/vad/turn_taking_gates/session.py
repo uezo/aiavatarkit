@@ -13,6 +13,11 @@ from .base import TurnTakingDecision, TurnTakingGate, _finite_number
 logger = logging.getLogger(__name__)
 
 
+def _duration_or_zero(value) -> float:
+    """Return a finite, positive duration in seconds, or zero."""
+    return float(value) if _finite_number(value) and value > 0 else 0.0
+
+
 @dataclass(frozen=True)
 class PlaybackEstimate:
     """Estimated response prefix; timing fields describe its last included chunk.
@@ -59,10 +64,10 @@ class TurnTakingSession:
 
     Start notifications timestamp receipt on the server's monotonic clock.
     ``should_take_turn()`` estimates the spoken prefix once, when the finalized user input
-    arrives. An optional timezone-aware ``speech_end_at`` removes the delay since
-    the user's estimated speech end from active playback progress. The estimate
-    is proportional to elapsed time and Unicode code-point length within each
-    chunk. A valid ``transaction_id`` groups started chunks from the same
+    arrives. With a timezone-aware ``speech_end_at``, the estimate describes playback
+    when the user started speaking, ``recorded_duration`` seconds before that speech
+    end. The estimate is proportional to elapsed time and Unicode code-point length
+    within each chunk. A valid ``transaction_id`` groups started chunks from the same
     response, allowing reconstruction of its spoken prefix at the target time.
     Only the current transaction is retained; chunks without a valid ID remain
     independent. Known gaps between same-response chunks use the preceding
@@ -211,7 +216,14 @@ class TurnTakingSession:
         self._log_control("final", playback_id, "response_final")
         return True
 
-    def estimate_playback(self, *, speech_end_at: Optional[datetime] = None) -> PlaybackEstimate:
+    def estimate_playback(
+        self, *, speech_end_at: Optional[datetime] = None, recorded_duration: float = 0.0,
+    ) -> PlaybackEstimate:
+        """Estimate playback when the user started speaking.
+
+        That is ``recorded_duration`` seconds before a timezone-aware ``speech_end_at``.
+        Without a valid ``speech_end_at``, the estimate describes the current time.
+        """
         playback = self._playback
         if self._closed or playback is None:
             return PlaybackEstimate(None, False, "", 0.0, 0.0, "closed" if self._closed else "idle")
@@ -220,8 +232,9 @@ class TurnTakingSession:
         if isinstance(speech_end_at, datetime) and speech_end_at.utcoffset() is not None:
             # Convert the wall-clock timestamp to a delay only once, then apply
             # that delay to the monotonic timeline shared by retained chunks.
+            # The user started speaking recorded_duration before their speech end.
             delay = max(0.0, (datetime.now(timezone.utc) - speech_end_at).total_seconds())
-            target_at -= delay
+            target_at -= delay + _duration_or_zero(recorded_duration)
         if self._transaction_id is not None:
             return replace(
                 self._estimate_transaction(target_at),
@@ -229,7 +242,7 @@ class TurnTakingSession:
             )
 
         # Preserve independent-chunk estimates for clients without a transaction
-        # ID: finished chunks stay inactive even if speech_end_at predates their end.
+        # ID: finished chunks stay inactive even if the speech start predates their end.
         elapsed = max(0.0, (now if playback.ended_at is None else playback.ended_at) - playback.started_at)
         if playback.ended_at is not None:
             reason = "completed" if playback.completed else "stopped"
@@ -344,9 +357,9 @@ class TurnTakingSession:
         recording_id: Optional[str] = None,
         speech_end_at: Optional[datetime] = None,
     ) -> TurnTakingDecision:
-        # Freeze the corrected estimate before any network await. A later
-        # start/end notification must not change the context of this decision.
-        estimate = self.estimate_playback(speech_end_at=speech_end_at)
+        # Freeze the estimate at the user's speech start before any network await.
+        # A later start/end notification must not change the context of this decision.
+        estimate = self.estimate_playback(speech_end_at=speech_end_at, recorded_duration=recorded_duration)
         task = asyncio.current_task()
         previous = self._current_task
         self._current_task = task

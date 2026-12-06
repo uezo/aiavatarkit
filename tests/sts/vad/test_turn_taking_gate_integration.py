@@ -234,6 +234,51 @@ async def test_default_skip_condition_uses_the_live_detector_duration(clock, con
 
 
 @pytest.mark.asyncio
+async def test_default_skip_condition_allows_rounding_at_the_threshold(clock):
+    gate = FixedGate(False)
+    vad = SpeechDetectorDummy(turn_taking_gate=gate, on_recording_started_min_duration=0.2)
+    recording = RecordingSessionBase("session")
+    # 0.2 seconds of speech in 0.1-second chunks reaches the threshold, so playback stops.
+    recording.record_duration = 0.1 + 0.1
+    assert vad._default_should_trigger_recording_started(None, recording)
+    # Subtracting the 0.3 seconds of silence that follows leaves the duration just under it.
+    for _ in range(3):
+        recording.record_duration += 0.1
+        recording.silence_duration += 0.1
+    duration = recording.record_duration - recording.silence_duration
+    assert duration < 0.2
+    begin_playback(vad, clock)
+    seen = collect_speech(vad)
+    try:
+        await dispatch(vad, text="at boundary", duration=duration)
+        assert [item[1] for item in seen] == ["at boundary"]
+        assert gate.calls == []
+    finally:
+        await vad.finalize_session("session")
+
+
+@pytest.mark.asyncio
+async def test_recording_started_allows_rounding_at_the_threshold(clock):
+    gate = FixedGate(False)
+    vad = SpeechDetectorDummy(turn_taking_gate=gate, on_recording_started_min_duration=0.8)
+    recording = RecordingSessionBase("session")
+    # 0.8 seconds of speech in 0.1-second chunks sums to just under the threshold.
+    for _ in range(8):
+        recording.record_duration += 0.1
+    assert recording.record_duration < 0.8
+    # Playback stops, and the same duration skips the gate.
+    assert vad._default_should_trigger_recording_started(None, recording)
+    begin_playback(vad, clock)
+    seen = collect_speech(vad)
+    try:
+        await dispatch(vad, text="at boundary", duration=recording.record_duration)
+        assert [item[1] for item in seen] == ["at boundary"]
+        assert gate.calls == []
+    finally:
+        await vad.finalize_session("session")
+
+
+@pytest.mark.asyncio
 async def test_recording_started_notification_alone_does_not_force_a_turn(clock):
     gate = FixedGate(False)
     vad = SpeechDetectorDummy(turn_taking_gate=gate, on_recording_started_min_duration=1.5)
@@ -330,7 +375,7 @@ async def test_unconfigured_gate_retains_text_or_duration_recording_start():
 
 
 @pytest.mark.asyncio
-async def test_speech_end_metadata_corrects_the_prefix_and_survives_dispatch(clock, monkeypatch):
+async def test_speech_timing_moves_the_prefix_to_speech_start_and_survives_dispatch(clock, monkeypatch):
     now = datetime(2026, 10, 1, 12, 0, 0, tzinfo=timezone.utc)
 
     class FixedDateTime(datetime):
@@ -346,8 +391,9 @@ async def test_speech_end_metadata_corrects_the_prefix_and_survives_dispatch(clo
     seen = collect_speech(vad)
     metadata = {"recording_id": "recording", "vad_performance": {"speech_end_at": speech_end_at}}
     try:
-        await dispatch(vad, metadata=metadata)
-        assert gate.calls == [("yes", "abc", "session")]
+        # The user spoke for 1 second and stopped 2 seconds ago, so they started 3 seconds ago.
+        await dispatch(vad, duration=1.0, metadata=metadata)
+        assert gate.calls == [("yes", "ab", "session")]
         assert gate.full_texts == ["abcdefghij"]
         assert seen[0][2] is metadata
         assert seen[0][2]["vad_performance"]["speech_end_at"] is speech_end_at

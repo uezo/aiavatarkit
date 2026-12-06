@@ -280,7 +280,7 @@ helps inspect results; the library default remains `1.0` second.
 
 This gate explicitly allows inputs that do not need playback-aware
 classification. It returns `True` when there is no recognized text, no playback
-at the estimated speech-end time, or no estimated spoken prefix, or when a
+when the user started speaking, or no estimated spoken prefix, or when a
 configured duration or response-end policy matches. Otherwise it returns `None`
 so the next gate can classify the input.
 
@@ -454,8 +454,11 @@ the next recording.
 
 Stopping playback does not finalize the recording or bypass a turn-end gate.
 The duration includes internal pauses and excludes current trailing silence;
-it is not a sum of voiced samples. A `max_duration` flush reports total recording
-duration, including trailing silence, and the skip condition uses that value.
+it is not a sum of voiced samples. A `max_duration` flush reports the total recording
+duration. If a speech end was already marked, because a turn-end gate held the turn
+or `UnifiedStreamSpeechDetector` waited for final results, the flush reports the
+duration up to that speech end, as a silence-based turn end does. The skip condition
+uses the reported value.
 The stop does not cancel generation in the pipeline. Instead, the WebSocket
 server drops the later output of that response, and of any response accepted
 while the user is still speaking. Each of them ends with an empty `final` marked
@@ -502,8 +505,8 @@ allows inputs in the final 300 ms of the
 Manager automatic bypass skips all children. An explicit bypass skips only
 later gates, so checks placed before it still run.
 
-This uses the estimated playback position at the user's speech end, including
-when the audio has naturally finished by decision time. Earlier chunks, gaps,
+This uses the estimated playback position when the user started speaking,
+including when the audio has naturally finished by decision time. Earlier chunks, gaps,
 unconfirmed final chunks, and interrupted audio do not qualify. A new chunk
 invalidates the previous final designation. The policy intentionally accepts
 acknowledgments in that final window too; it does not change Jev's threshold.
@@ -569,16 +572,18 @@ The gate retains started chunks for the current transaction. A different
 transaction replaces that history; previous responses are not retained. Missing,
 empty, or invalid transaction IDs use independent single-chunk tracking.
 
-The VAD supplies `vad_performance.speech_end_at` to estimate what was spoken at
-the **end of the user's speech**, rather than when classification begins. The
-session subtracts the delay from current UTC time to that timezone-aware
-timestamp from its monotonic clock. Future timestamps contribute zero delay;
-missing, invalid, or timezone-naive timestamps use decision time.
+The VAD supplies `vad_performance.speech_end_at` and the recorded duration so the
+gate can estimate what was spoken at the **start of the user's speech**, rather
+than when classification begins. The user started speaking the recorded duration
+before that timezone-aware timestamp; the session subtracts the delay from
+current UTC time to that moment from its monotonic clock. Future timestamps
+contribute zero delay before the duration is applied; missing, invalid, or
+timezone-naive timestamps use decision time without applying the duration.
 
 For each chunk started by that target time, the estimate includes its spoken
 text. A partial chunk contributes
 `text[:floor(len(text) * elapsed / duration_seconds)]`. Prefixes accumulate within
-the transaction, so a speech end in an earlier chunk or a known gap can still be
+the transaction, so a speech start in an earlier chunk or a known gap can still be
 evaluated after the next chunk starts. Automatic bypass and `TurnTakingBypassGate`
 treat ended or expired playback without a transaction ID as a single-chunk bypass.
 
@@ -631,7 +636,7 @@ Await its `aclose()` if a helper was returned to finish pending cleanup.
 `gate.create_session(...)` creates an unregistered helper for direct use; callers
 own its `should_take_turn()` calls and cleanup. Inspect registered playback with
 `gate.get_session(session_id)` and, when present,
-`session.estimate_playback(speech_end_at=...)`.
+`session.estimate_playback(speech_end_at=..., recorded_duration=...)`.
 
 Use a new session ID for each connection. Playback bridges must reject controls
 from disconnected connections before updating state. Evaluation obtains the
@@ -724,7 +729,8 @@ Keep the following boundaries in mind:
   disable their own automatic bypass. For a chain, place wakeword checks before
   an explicit `TurnTakingBypassGate`, or disable the Manager's automatic bypass
   with `bypass_enabled=False`.
-- Progress is an approximation at the user's speech end, not speech onset.
+- Progress is an approximation at the user's speech onset, derived from the
+  speech end and the recorded duration.
   Network delay and uneven text-to-audio alignment affect it. The continuation
   hint previews unread text; it does not claim the user heard it.
 - The gate cannot predict chunks it has not received. It retains only the

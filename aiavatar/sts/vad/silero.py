@@ -50,6 +50,16 @@ class RecordingSession(RecordingSessionBase):
             "turn_end_gate_held": self.turn_end_gate_held,
         }
 
+    def duration_to_speech_end(self) -> float:
+        """Return the recorded duration up to the marked speech end.
+
+        The silence after that end is left out, as at a silence-based turn end.
+        Without a marked speech end, this is the whole recording.
+        """
+        if self.speech_end_at is None:
+            return self.record_duration
+        return self.record_duration - self.silence_duration
+
     def reset(self):
         super().reset()
         self.is_speech_active = False
@@ -471,7 +481,7 @@ class SileroSpeechDetector(SpeechDetector):
                 metadata = self._build_vad_performance_metadata(session)
                 asyncio.create_task(self.execute_on_speech_detected(
                     recorded_data,
-                    session.record_duration,
+                    session.duration_to_speech_end(),
                     session.session_id,
                     metadata,
                 ))

@@ -71,7 +71,8 @@ class SpeechDetector(ABC):
             )
 
     def _default_skip_turn_taking(self, text: Optional[str], recorded_duration: float) -> bool:
-        return recorded_duration >= self.on_recording_started_min_duration
+        # Allow for rounding: a duration summed from chunk lengths can fall just under the threshold it reaches.
+        return recorded_duration >= self.on_recording_started_min_duration - 1e-9
 
     def _close_turn_taking_session(self, session_id: str) -> Optional[TurnTakingSession]:
         if self.turn_taking_gate is not None:
@@ -129,8 +130,8 @@ class SpeechDetector(ABC):
 
     def _default_should_trigger_recording_started(self, text: Optional[str], session: RecordingSessionBase) -> bool:
         """Use duration only with a turn-taking gate; otherwise also use text length."""
-        # Duration-based condition
-        if session.record_duration - session.silence_duration >= self.on_recording_started_min_duration:
+        # Duration-based condition. Allow for rounding, as _default_skip_turn_taking does.
+        if session.record_duration - session.silence_duration >= self.on_recording_started_min_duration - 1e-9:
             return True
         # Short acknowledgments must reach the gate before they can stop playback.
         if self.turn_taking_gate is None and text and len(text) >= self.on_recording_started_min_text_length:

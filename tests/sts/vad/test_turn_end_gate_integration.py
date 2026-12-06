@@ -165,6 +165,8 @@ async def test_silero_max_duration_overrides_gate_hold_without_timeout(monkeypat
     await asyncio.sleep(0.05)
 
     assert len(detected) == 1
+    # The duration ends at the speech end, without the 0.3 seconds of silence held after it.
+    assert detected[0][1] == pytest.approx(0.2)
     assert detected[0][2] == session_id
     assert detector.get_session(session_id).is_recording is False
 
@@ -203,6 +205,8 @@ async def test_stream_max_duration_overrides_gate_hold_without_timeout(monkeypat
 
     assert len(detected) == 1
     assert detected[0][1] == "こんにちは"
+    # The duration ends at the speech end, without the 0.3 seconds of silence held after it.
+    assert detected[0][2] == pytest.approx(0.2)
     assert detected[0][3] == session_id
     assert detector.get_session(session_id).is_recording is False
 

@@ -554,7 +554,23 @@ async def test_max_duration_ends_the_turn_without_waiting(make_detector):
     await stream_of(detector).result("1", "長い話", 0.0, 0.1)
     assert await feed(detector, VOICE, VOICE) is False  # Chunk 2 reaches max_duration.
     await settle()
-    assert [text for text, _ in detector.final] == ["長い話"]
+    # Without a speech end, the duration is the whole recording.
+    assert detector.final == [("長い話", pytest.approx(0.3))]
+
+
+@pytest.mark.asyncio
+async def test_max_duration_during_the_wait_ends_the_duration_at_the_speech_end(make_detector):
+    # The speech end and the duration give the speech start, so the duration leaves out
+    # the silence after the speech end, as at a silence-based turn end.
+    detector = make_detector(max_duration=0.5)
+    await feed(detector, VOICE)
+    await stream_of(detector).result("1", "こんにちは", 0.0, 0.1)
+
+    assert await feed(detector, SILENCE, SILENCE, SILENCE) is True  # Waits from chunk 2.
+    assert await feed(detector, SILENCE) is False  # Chunk 4 reaches max_duration.
+    await settle()
+    assert detector.final == [("こんにちは", pytest.approx(0.1))]
+    assert detector.metadata[0]["vad_performance"]["speech_end_at"] is not None
 
 
 @pytest.mark.asyncio

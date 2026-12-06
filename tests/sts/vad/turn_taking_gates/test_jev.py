@@ -1138,6 +1138,56 @@ async def test_speech_end_delay_shortens_prefix_sent_to_jev(monotonic_clock, wal
 
 
 @pytest.mark.asyncio
+async def test_estimate_is_taken_when_the_user_started_speaking(monotonic_clock, wall_clock):
+    requests = []
+
+    async def respond(request):
+        requests.append(json.loads(request.content)["state"])
+        return httpx.Response(200, json=response_body(0.1))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        session = JevTurnTakingGate(http_client=client, api_key="test-key").create_session("session")
+        try:
+            session.start_playback("playback", "ABCDEFGHIJ", 10)
+            monotonic_clock.now += 5
+            # The user spoke for 2 seconds and stopped 1 second ago, so they started 3 seconds ago.
+            speech_end_at = wall_clock.now - timedelta(seconds=1)
+            estimate = session.estimate_playback(speech_end_at=speech_end_at, recorded_duration=2.0)
+            assert estimate.elapsed_seconds == 2
+            assert estimate.assistant_spoken_text == "AB"
+            await session.should_take_turn("うん", recorded_duration=2.0, speech_end_at=speech_end_at)
+        finally:
+            await session.aclose()
+
+    assert requests == [{"user_text": "うん", "assistant_spoken_text": "AB", "assistant_full_text": "ABCDEFGHIJ"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speech_end_kind,recorded_duration", [
+    ("valid", -1.0), ("valid", float("nan")), ("valid", True), ("missing", 2.0), ("naive", 2.0),
+])
+async def test_unusable_duration_or_speech_end_does_not_move_the_estimate_back(
+    speech_end_kind, recorded_duration, monotonic_clock, wall_clock
+):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: None)) as client:
+        session = JevTurnTakingGate(http_client=client, api_key="test-key").create_session("session")
+        try:
+            session.start_playback("playback", "ABCDEFGHIJ", 10)
+            monotonic_clock.now += 5
+            speech_end_at = {
+                "valid": wall_clock.now - timedelta(seconds=1),
+                "missing": None,
+                "naive": (wall_clock.now - timedelta(seconds=1)).replace(tzinfo=None),
+            }[speech_end_kind]
+            estimate = session.estimate_playback(speech_end_at=speech_end_at, recorded_duration=recorded_duration)
+            expected_elapsed = 4 if speech_end_kind == "valid" else 5
+            assert estimate.elapsed_seconds == expected_elapsed
+            assert estimate.assistant_spoken_text == "ABCDEFGHIJ"[:expected_elapsed]
+        finally:
+            await session.aclose()
+
+
+@pytest.mark.asyncio
 async def test_speech_end_before_latest_chunk_start_allows_without_api(monotonic_clock, wall_clock):
     def unexpected_request(request):
         pytest.fail("An input ending before the latest chunk must not use a later chunk's words")
