@@ -15,9 +15,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_INSTRUCTIONS = (
     "Evaluate whether a user speaking while an assistant is talking should take the conversational floor. "
     "The assistant_spoken_text is an approximate spoken prefix of the current assistant response, inferred "
-    "from playback progress at the user's estimated speech end when available, otherwise at decision time. "
-    "It may include earlier audio chunks of that same response, but is not an exact snapshot of when "
-    "the user started speaking. Do not invent prior context or assume later words were already spoken. "
+    "from playback progress at the user's estimated speech start when available, otherwise at decision time. "
+    "It may include earlier audio chunks of that same response. "
+    "Do not invent prior context or assume later words were already spoken. "
     "The separate assistant_full_text contains the complete text of known audio chunks whose playback "
     "has started for this response, including words not yet spoken. It may not contain the entire response. "
     "Use this full text to interpret a question currently being spoken, without assuming unheard words "

@@ -264,7 +264,7 @@ class TurnTakingGate(ABC):
 
         ``assistant_full_text`` covers started chunks of the current response;
         it does not imply that the user heard them or that the response is complete.
-        ``playback`` is a snapshot at speech end. ``recorded_duration`` and the
+        ``playback`` is a snapshot at the user's speech start. ``recorded_duration`` and the
         session's ``default_skip_condition`` let a bypass gate apply VAD policy.
         ``is_current`` lets composite gates reject superseded input between children.
         Implementations may accept unused context through ``**kwargs``.

@@ -469,7 +469,7 @@ class SileroStreamSpeechDetector(SileroSpeechDetector):
                             session.reset()
                             return session.is_recording
 
-                    self._dispatch_speech_detected(session, final_text, session.record_duration)
+                    self._dispatch_speech_detected(session, final_text, session.duration_to_speech_end())
                 else:
                     if self.debug:
                         logger.info("No text recognized at max duration, skipping")
